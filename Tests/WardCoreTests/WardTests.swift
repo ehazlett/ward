@@ -716,6 +716,35 @@ final class WardTests: XCTestCase {
         XCTAssertNil(read(try broker(), "loose"))
     }
 
+    func testAnOldWardStillRunningIsSaidToBe() throws {
+        let b = try broker(), unknown = Data(#"{"verb":"fromTheFuture"}"#.utf8)
+        let server = try SocketServer(path: home.controlSocket) { Control.serve($0, b) }
+        let link = try Connection(to: home.controlSocket)
+        XCTAssertTrue(link.send(unknown))
+        let said = try JSONDecoder.stable.decode(Reply.self, from: XCTUnwrap(link.message(limit: 1 << 20)))
+        XCTAssertEqual(said.error, Control.outdated.message)
+        link.close()
+        _ = server
+
+        // One from before says it its own way. That is only taken for this when there is an update.
+        for (update, wanted) in [("9.9.9", true), (nil, false)] as [(String?, Bool)] {
+            let old = Home(home.url.appendingPathComponent(wanted ? "o1" : "o2"))
+            try FileManager.default.createDirectory(at: old.url, withIntermediateDirectories: true)
+            try old.save(home.load())
+            b.update = update
+            let s = try SocketServer(path: old.controlSocket) { link in
+                while let m = link.message(limit: 1 << 20) {
+                    var r = Reply()
+                    if String(decoding: m, as: UTF8.self).contains("status") { r = try! Control.answer(Request(.status), b, self.outside) }
+                    else { do { _ = try JSONDecoder.stable.decode(Request.self, from: unknown) } catch { r.error = "Ward could not do that: \(error.localizedDescription)" } }
+                    _ = link.send(try! JSONEncoder.stable.encode(r))
+                }
+            }
+            XCTAssertThrowsError(try Client(old).ask(Request(.move))) { XCTAssertEqual($0.localizedDescription == Control.outdated.message, wanted, $0.localizedDescription) }
+            _ = s
+        }
+    }
+
     // MARK: the small parts
 
     func testEnvFiles() throws {

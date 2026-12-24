@@ -189,12 +189,14 @@ public struct Reply: Codable {
 
 enum Control {
     static let limit = 4 * 1024 * 1024
+    static let outdated = WardError("Ward was updated, but the old version is still running. Run: ward lock. Then wait a few seconds and try again.")
 
     static func serve(_ link: Connection, _ broker: Broker) {
         while let message = link.message(limit: limit) {
             var reply = Reply()
             do {
-                let q = try JSONDecoder.stable.decode(Request.self, from: message)
+                // What it does not know comes from a newer one, put here while this one runs.
+                guard let q = try? JSONDecoder.stable.decode(Request.self, from: message) else { throw outdated }
                 // Herdr watches all the time, so that is not worth finding out who it is.
                 if q.verb == .watch { reply.watched = broker.watch(since: q.since, seconds: q.seconds ?? 0, for: link.peer) }
                 else if q.verb == .phone, let ask = q.phone { reply.phone = try broker.answer(ask, pid: link.peer) }
@@ -325,7 +327,12 @@ public struct Client {
     }
     public func ask(_ q: Request) throws -> Reply {
         let r = try exchange(q)
-        if let e = r.error { throw WardError(e, r.kind ?? .other) }
+        if let e = r.error {
+            // How 1.1.0 and before say that they do not know a command.
+            let unknown = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "")).localizedDescription
+            if e == "Ward could not do that: \(unknown)", let s = try? exchange(Request(.status)).status, s.update != nil { throw Control.outdated }
+            throw WardError(e, r.kind ?? .other)
+        }
         return r
     }
 }
