@@ -399,7 +399,9 @@ public final class Broker {
         w.told = true
         guard Push.isOn(home), !waiting.contains(where: { $0 !== w && $0.told && !$0.settled }) else { return }
         let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil }
-        let until = Date(timeIntervalSinceNow: left), info = w.info
+        // Those that came together get here in any order: it is the first of them that is told of.
+        let first = waiting.first { !$0.settled && $0.here == nil } ?? w
+        let until = Date(timeIntervalSinceNow: first === w ? left : first.deadline - uptime()), info = first.info
         for device in phones {
             let to = pushTo[device.id]!
             pushing.async {
