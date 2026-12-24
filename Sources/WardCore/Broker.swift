@@ -29,7 +29,7 @@ public final class Broker {
         /// which shows the request first and approves it over the control socket. Off, never by itself.
         public var prompts = true
         /// How long a request waits before paired phones are told of it. At once when Touch ID can't ask.
-        public var tell: Double = 10
+        public var tell: Double = 30
         /// How soon Touch ID is tried again after it could not ask.
         public var retry: Double = 5
         public init() {}

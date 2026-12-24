@@ -149,7 +149,7 @@ each; see `Sources/WardCore/Phone.swift` for the format.
   paired phone.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
 
-If you turn on notifications in the app, Ward sends one when a request has waited 10 seconds. They go through a
+If you turn on notifications in the app, Ward sends one when a request has waited 30 seconds. They go through a
 relay at `push.nytra.io`, because Apple only accepts them from the app's developer. The relay sees your phone's
 push token, a random ID for your Mac and the time. The notification says who asks and for what, sealed so that
 only your phone can read it. The relay can't, and can't approve it either. Ward
