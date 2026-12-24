@@ -1,0 +1,129 @@
+# Using Ward
+
+## Spaces
+
+A space is a named group of keys and variables, usually one per project. Each has its own encryption key, so
+unlocking one doesn't open the others. The `global` space holds what you use everywhere.
+
+```sh
+ward set API_TOKEN --space web        # creates the space if needed
+ward run --space web -- make deploy
+```
+
+When you name a space other than the one you're in, Ward asks for Touch ID every time.
+
+With Herdr, Ward uses the space of the terminal you're in, plus `global`. If a variable is in both, the
+space's value is used. Git worktrees use their repository's space. Without Herdr, you're in `global`.
+
+## Sets
+
+A set is a separate group of variables within a space. You only get it by name:
+
+```sh
+ward set API_TOKEN --set prod
+ward run --set prod -- make deploy
+```
+
+## Asking every time
+
+Add `--always` to be asked on every use, even while the space is unlocked:
+
+```sh
+ward add ~/.ssh/id_ed25519 prod --always
+ward update prod --no-always          # change it later
+ward update --set prod --always       # for a set of variables
+```
+
+## Backups
+
+```sh
+ward backup ~/Backups                 # or --icloud
+ward backup --check ~/Backups/ward-2026-01-01-120000.json
+```
+
+Values are encrypted, but names, public keys and settings are readable. You need the recovery code to restore a
+backup, so don't store the two together. To restore on a new Mac, run `ward recover --from FILE`, then
+`ward install`.
+
+## Syncing Macs
+
+Run `ward sync start` on your first Mac. On each new one, run `ward sync join` before `ward install`, and enter
+your recovery code. After that, unlock the global space on the first Mac so it can accept the new one.
+
+Every Mac has a full copy and works offline. If two of them change the same variable at the same time, Ward
+keeps one value and tells you which in `ward status`.
+
+To remove a Mac, use its name from `ward status`:
+
+```sh
+ward sync remove laptop --keep        # stops syncing, keeps its keys
+ward sync remove laptop --erase       # deletes its keys next time it's online and unlocked
+```
+
+Removing a Mac changes the encryption keys, so it can't read anything you add later. It may still have what it
+had before. **If you lose a Mac, replace the keys and secrets Ward lists**, and remove the Mac from your Apple
+Account too.
+
+Sync only works in the signed app that Homebrew installs.
+
+## Scripts
+
+```sh
+ward ls NAME --global --set default                  # check that a variable exists; never asks
+ward get NAME --global --set default --use-unlock    # print the value; asks only while locked
+ward get --global --set default --use-unlock --json  # print the whole set as {"NAME": "value"}
+ward ls --json                                       # list everything, without values
+```
+
+Pass the space and set explicitly so your script works the same from any terminal.
+
+- `get` asks for Touch ID on every call unless you add `--use-unlock`. That also drops the trailing newline.
+- Sets marked `--always` and spaces you aren't in ask on every call regardless. Read the whole set with `--json`
+  to be asked once.
+- Without `--set`, `ls NAME` looks through SSH keys and every set.
+
+`ls --json` returns a list. Variables look like this, where `name` is the set:
+
+```json
+{"kind": "env", "space": "global", "name": "default", "variables": ["API_TOKEN"], "always": false, "updated": "2026-01-01T12:00:00Z"}
+```
+
+SSH keys have `"kind": "ssh"`, plus `type`, `fingerprint` and `publicKey`. New fields may be added.
+
+`get` and `ls` exit with:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Any other error |
+| 2 | Bad usage |
+| 3 | Not found |
+| 4 | Denied, or the prompt was dismissed |
+| 5 | Timed out |
+| 6 | Couldn't ask, or Touch ID failed |
+| 7 | Ward isn't running or isn't set up |
+
+Only 3 means the variable doesn't exist. `ward run` exits with your command's code.
+
+## Showing requests in another app
+
+`ward watch --since VERSION --wait 20s` prints JSON when a request comes in or something locks or unlocks. While
+an app keeps calling it, Ward leaves it to that app to show requests, and `ward approve ID` brings up Touch ID.
+If nothing is watching, Ward prompts by itself.
+
+## Unlocking from a phone
+
+A phone app can unlock Ward and answer requests by running `ward mobile` over SSH. Messages are one line of JSON
+each; see `Sources/WardCore/Phone.swift` for the format.
+
+- Pairing needs Touch ID on your Mac, where you check that the code matches the one on your phone.
+- Your Mac and phone can both show a request. The first answer counts.
+- If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a
+  paired phone.
+- To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
+
+If you turn on notifications in the app, Ward sends one when a request has waited 10 seconds. They go through a
+relay at `push.nytra.io`, because Apple only accepts them from the app's developer. The relay sees your phone's
+push token, a random ID for your Mac and the time. It doesn't see what the request is and can't approve it. Ward
+doesn't contact it unless you turn notifications on. Use `ward push off` to disable them on a Mac, or
+`ward push on --relay URL` to use your own relay.

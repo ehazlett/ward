@@ -1,0 +1,199 @@
+import CryptoKit
+import Foundation
+
+// What is stored. Names, public keys and dates are readable while locked; secrets are not.
+//
+//   device key (Touch ID, a phone, the recovery code)
+//     └─ unwraps a space's key (HPKE)
+//          └─ opens that space's secrets (AES-GCM, their metadata authenticated with them)
+
+/// Something that can unlock: it holds a private key only it can use.
+public struct Device: Codable, Equatable {
+    public enum Kind: String, Codable { case touchID, recovery, phone, software }
+    public var id: String
+    public var name: String
+    public var kind: Kind
+    /// P-256, X9.63.
+    public var publicKey: Data
+    /// What this Mac needs to use the key: a Secure Enclave key's handle, useless on any other Mac.
+    public var handle: Data?
+    public var added: Date
+    /// What checks this device's snapshots (`Signer`). Nil is not encoded, so older lists keep their tag.
+    var signer: Data?
+}
+
+struct Wrapped: Codable, Equatable {
+    var encapsulated: Data
+    var ciphertext: Data
+}
+
+struct Former: Codable, Equatable {
+    /// Under a key that came after it, by that one's name.
+    var sealed: [String: Data] = [:]
+    /// Two Macs can each make a new key at once. Until one is sealed with the other, devices open it.
+    var wraps: [String: Wrapped] = [:]
+}
+
+/// Where secrets belong: "global", or a Herdr space. Each has its own key, so opening one opens no other.
+public struct Space: Codable, Equatable {
+    public static let global = "global"
+    public var id: String
+    public var name: String
+    var wraps: [String: Wrapped]
+    public var created: Date
+    /// Tells the space's key from any other, for one that comes from a phone. Nil in keyrings from
+    /// before phones, until one is paired.
+    var check: Data?
+    /// Counts the keys it has had, once a Mac was removed. The greater one holds.
+    var generation: Int?
+    /// Keys it had before, by `Crypto.name`, for what was sealed with them.
+    var former: [String: Former]?
+    public var isGlobal: Bool { name == Space.global }
+}
+
+public struct Item: Codable, Equatable {
+    public enum Kind: String, Codable { case ssh, env }
+    public var id: String
+    public var space: String
+    public var kind: Kind
+    public var name: String
+    /// Asked for every time, even while its space is unlocked.
+    public var always: Bool
+    /// An SSH key's public half, as the agent lists it.
+    public var publicKey: Data?
+    public var variables: [String]
+    public var updated: Date
+    var sealed: Data = Data()
+}
+
+struct Keyring: Codable, Equatable {
+    var version = 1
+    var devices: [Device] = []
+    var spaces: [Space] = []
+    var items: [Item] = []
+    /// Proves the devices were listed by someone who could open the global space. Checked before a
+    /// new space's key is given to them, so an added line in the file does not get one.
+    var devicesTag = Data()
+    /// This Mac's device, and what it remembers for syncing. Never published.
+    var me: String?
+    var sync: SyncState?
+
+    func space(named name: String) -> Space? { spaces.first { $0.name == name } }
+    func space(id: String) -> Space? { spaces.first { $0.id == id } }
+}
+
+enum Crypto {
+    static let suite = HPKE.Ciphersuite.P256_SHA256_AES_GCM_256
+
+    static func newID() -> String { UUID().uuidString.lowercased() }
+
+    private static func context(_ space: String, _ device: String) -> Data { Data("ward/v1/space/\(space)/\(device)".utf8) }
+
+    static func wrap(_ key: SymmetricKey, space: String, for device: Device) throws -> Wrapped {
+        let pub = try P256.KeyAgreement.PublicKey(x963Representation: device.publicKey)
+        var s = try HPKE.Sender(recipientKey: pub, ciphersuite: suite, info: context(space, device.id))
+        return Wrapped(encapsulated: s.encapsulatedKey, ciphertext: try s.seal(key.withUnsafeBytes { Data($0) }))
+    }
+
+    static func unwrap<K: HPKEDiffieHellmanPrivateKey>(_ w: Wrapped, space: String, device: String, with key: K) throws -> SymmetricKey {
+        var r = try HPKE.Recipient(privateKey: key, ciphersuite: suite, info: context(space, device), encapsulatedKey: w.encapsulated)
+        return SymmetricKey(data: try r.open(w.ciphertext))
+    }
+
+    /// Everything about an item but its secret, with its space's name: changing any of it on disk
+    /// (moving a key to another space, dropping "always") makes the secret unreadable.
+    private static func metadata(_ item: Item, in space: Space) throws -> Data {
+        var bare = item
+        bare.sealed = Data()
+        return try JSONEncoder.stable.encode([space.id, space.name, String(decoding: JSONEncoder.stable.encode(bare), as: UTF8.self)])
+    }
+
+    static func seal(_ secret: Data, into item: Item, space: Space, key: SymmetricKey) throws -> Item {
+        var out = item
+        out.sealed = try AES.GCM.seal(secret, using: key, authenticating: metadata(item, in: space)).combined!
+        return out
+    }
+
+    static func open(_ item: Item, space: Space, key: SymmetricKey) throws -> Data {
+        // One changed on a Mac that had not heard of a new key yet is under the one before.
+        for k in [key] + older(space, key) { if let data = try? openNow(item, space: space, key: k) { return data } }
+        throw WardError("\(item.name) could not be opened: its record was changed outside Ward or is damaged.")
+    }
+    static func openNow(_ item: Item, space: Space, key: SymmetricKey) throws -> Data {
+        try AES.GCM.open(.init(combined: item.sealed), using: key, authenticating: metadata(item, in: space))
+    }
+
+    /// The keys a space had before `key`, as far as that opens them.
+    static func older(_ space: Space, _ key: SymmetricKey) -> [SymmetricKey] {
+        guard let former = space.former, !former.isEmpty else { return [] }
+        var known = [name(key, space: space.id): key], out: [SymmetricKey] = [], again = true
+        while again {
+            again = false
+            for (id, f) in former where known[id] == nil {
+                for (by, sealed) in f.sealed {
+                    guard let k = known[by], let raw = try? AES.GCM.open(.init(combined: sealed), using: k, authenticating: formerContext(space.id, id)) else { continue }
+                    (known[id], again) = (SymmetricKey(data: raw), true)
+                    out.append(SymmetricKey(data: raw))
+                    break
+                }
+            }
+        }
+        return out
+    }
+    static func sealFormer(_ old: SymmetricKey, space: String, under key: SymmetricKey) throws -> Data {
+        try AES.GCM.seal(old.withUnsafeBytes { Data($0) }, using: key, authenticating: formerContext(space, name(old, space: space))).combined!
+    }
+    private static func formerContext(_ space: String, _ id: String) -> Data { Data("ward/v1/former/\(space)/\(id)".utf8) }
+    /// What tells a space's keys apart.
+    static func name(_ key: SymmetricKey, space: String) -> String { check(key, space: space).base64EncodedString() }
+
+    /// Proves that someone who could open the space had a device taken out.
+    static func removalProof(_ device: String, keep: Bool, space: String, key: SymmetricKey) -> Data {
+        let k = HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("ward/v1/removal".utf8), outputByteCount: 32)
+        return Data(HMAC<SHA256>.authenticationCode(for: Data("\(space)/\(device)/\(keep)".utf8), using: k))
+    }
+
+    static func devicesTag(_ devices: [Device], global: SymmetricKey) throws -> Data {
+        let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: global, info: Data("ward/v1/devices".utf8), outputByteCount: 32)
+        return Data(HMAC<SHA256>.authenticationCode(for: try JSONEncoder.stable.encode(devices), using: key))
+    }
+
+    /// The list in this Mac's own keyring may still have the tag of the key before.
+    static func ownDevicesAreGenuine(_ ring: Keyring, global: SymmetricKey) throws -> Bool {
+        guard let space = ring.space(named: Space.global) else { return false }
+        return try ([global] + older(space, global)).contains { try devicesAreGenuine(ring, global: $0) }
+    }
+
+    static func devicesAreGenuine(_ ring: Keyring, global: SymmetricKey) throws -> Bool {
+        let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: global, info: Data("ward/v1/devices".utf8), outputByteCount: 32)
+        return HMAC<SHA256>.isValidAuthenticationCode(ring.devicesTag, authenticating: try JSONEncoder.stable.encode(ring.devices), using: key)
+    }
+
+    static func check(_ key: SymmetricKey, space: String) -> Data {
+        let k = HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("ward/v1/check".utf8), outputByteCount: 32)
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(space.utf8), using: k))
+    }
+
+    /// Whether `key` is the space's. Sealing something with a wrong one would lose it.
+    static func isKey(_ key: SymmetricKey, of space: Space) -> Bool {
+        guard let check = space.check else { return false }
+        let k = HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("ward/v1/check".utf8), outputByteCount: 32)
+        return HMAC<SHA256>.isValidAuthenticationCode(check, authenticating: Data(space.id.utf8), using: k)
+    }
+
+    // The recovery code is 160 random bits, so it needs no slow hashing: there is nothing to guess.
+    static func newRecoveryCode() -> String {
+        let bytes = SymmetricKey(size: .init(bitCount: 160)).withUnsafeBytes { Data($0) }
+        let text = Array(Base32.encode(bytes))
+        return stride(from: 0, to: text.count, by: 4).map { String(text[$0..<min($0 + 4, text.count)]) }.joined(separator: "-")
+    }
+
+    static func recoveryKey(_ code: String) throws -> P256.KeyAgreement.PrivateKey {
+        guard let bytes = Base32.decode(code), bytes.count == 20 else { throw WardError("That is not a recovery code: it has 32 letters and digits.") }
+        for n in 0..<8 { // A scalar outside the curve's range is one in 2^32.
+            let raw = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: bytes), info: Data("ward/v1/recovery/\(n)".utf8), outputByteCount: 32)
+            if let key = try? P256.KeyAgreement.PrivateKey(rawRepresentation: raw.withUnsafeBytes { Data($0) }) { return key }
+        }
+        throw WardError("The recovery code gives no key.")
+    }
+}

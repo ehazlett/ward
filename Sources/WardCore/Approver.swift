@@ -1,0 +1,112 @@
+import CryptoKit
+import Foundation
+import LocalAuthentication
+import Security
+
+/// A device's side of an unlock: it asks its person, then unwraps the keys. Touch ID here; a phone
+/// can be another, given the same wrapped keys.
+protocol Approver: AnyObject {
+    /// Asks once for all of `spaces`. Throws `Refusal` when the person says no.
+    func release(_ spaces: [Space], for device: Device, reason: String) throws -> [String: SymmetricKey]
+    /// Takes the prompt down: something else answered, or nobody did.
+    func cancel()
+}
+
+struct Refusal: Error {}
+
+/// The person could not be asked here now, as behind a locked screen. Not a no.
+struct Unavailable: LocalizedError {
+    let errorDescription: String?
+    init(_ why: String) { errorDescription = why }
+}
+
+extension Approver {
+    func unwrap<K: HPKEDiffieHellmanPrivateKey>(_ spaces: [Space], device: Device, key: K) throws -> [String: SymmetricKey] {
+        var out: [String: SymmetricKey] = [:]
+        for s in spaces {
+            guard let w = s.wraps[device.id] else { throw WardError("\(device.name) cannot open \(s.name).") }
+            out[s.id] = try Crypto.unwrap(w, space: s.id, device: device.id, with: key)
+            // One that lost to another made at the same time, so that this can be put right.
+            for (id, f) in s.former ?? [:] where f.sealed.isEmpty {
+                if let w = f.wraps[device.id] { out["\(s.id)#\(id)"] = try? Crypto.unwrap(w, space: s.id, device: device.id, with: key) }
+            }
+        }
+        return out
+    }
+}
+
+public enum Touch {
+    /// A key in this Mac's Secure Enclave that takes a finger to use. A finger added or removed in
+    /// System Settings ends it, and the recovery code makes another.
+    static func makeDevice() throws -> Device {
+        var error: Unmanaged<CFError>?
+        guard SecureEnclave.isAvailable else { throw WardError("This Mac has no Secure Enclave.") }
+        guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
+            throw WardError("Touch ID cannot be used now. Set it up in System Settings, or open the lid.")
+        }
+        guard let access = access(&error) else { throw WardError("Could not make a Touch ID key.") }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+        return Device(id: Crypto.newID(), name: "Touch ID on \(Host.current().localizedName ?? "this Mac")", kind: .touchID,
+                      publicKey: key.publicKey.x963Representation, handle: key.dataRepresentation, added: Date())
+    }
+
+    fileprivate static func access(_ error: inout Unmanaged<CFError>?) -> SecAccessControl? {
+        SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .biometryCurrentSet], &error)
+    }
+}
+
+final class TouchApprover: Approver {
+    private let lock = NSLock()
+    private var context: LAContext?
+
+    func release(_ spaces: [Space], for device: Device, reason: String) throws -> [String: SymmetricKey] {
+        guard let handle = device.handle else { throw WardError("\(device.name) has no key on this Mac.") }
+        let context = LAContext()
+        lock.withLock { self.context = context }
+        defer { lock.withLock { self.context = nil }; context.invalidate() }
+        // One touch, whose context then uses the key for each space.
+        var made: Unmanaged<CFError>?, failure: Error?
+        guard let access = Touch.access(&made) else { throw WardError("Touch ID cannot be used now.") }
+        let done = DispatchSemaphore(value: 0)
+        context.evaluateAccessControl(access, operation: .useKeyKeyExchange, localizedReason: reason) { ok, error in
+            if !ok { failure = error ?? Refusal() }
+            done.signal()
+        }
+        done.wait()
+        if let failure {
+            switch (failure as? LAError)?.code {
+            case .userCancel, .appCancel, .invalidContext, .authenticationFailed, .userFallback: throw Refusal()
+            // Locked, locked while it asked, the lid closed, or too many wrong fingers.
+            case .notInteractive, .systemCancel, .biometryNotAvailable, .biometryLockout, .biometryDisconnected:
+                throw Unavailable("Touch ID: \(failure.localizedDescription)")
+            default: throw WardError("Touch ID: \(failure.localizedDescription)")
+            }
+        }
+        let key: SecureEnclave.P256.KeyAgreement.PrivateKey
+        do {
+            key = try .init(dataRepresentation: handle, authenticationContext: context)
+            return try unwrap(spaces, device: device, key: key)
+        } catch let e as WardError { throw e }
+        catch { throw WardError("The Touch ID key no longer works, as happens when fingerprints change. Run: ward recover") }
+    }
+
+    func cancel() { lock.withLock { context }?.invalidate() }
+}
+
+#if WARD_TESTING
+/// Approves by itself, for tests of the whole program. Not in a normal build.
+final class SoftwareApprover: Approver {
+    static func makeDevice() -> Device {
+        let key = P256.KeyAgreement.PrivateKey()
+        return Device(id: Crypto.newID(), name: ProcessInfo.processInfo.environment["WARD_TEST_NAME"] ?? "Test device", kind: .software, publicKey: key.publicKey.x963Representation,
+                      handle: key.rawRepresentation, added: Date())
+    }
+    func release(_ spaces: [Space], for device: Device, reason: String) throws -> [String: SymmetricKey] {
+        FileHandle.standardError.write(Data("PROMPT \(reason)\n".utf8))
+        if ProcessInfo.processInfo.environment["WARD_TEST_ANSWER"] == "no" { throw Refusal() }
+        if ProcessInfo.processInfo.environment["WARD_TEST_ANSWER"] == "locked" { throw Unavailable("Touch ID: User interaction required.") }
+        return try unwrap(spaces, device: device, key: P256.KeyAgreement.PrivateKey(rawRepresentation: device.handle ?? Data()))
+    }
+    func cancel() {}
+}
+#endif

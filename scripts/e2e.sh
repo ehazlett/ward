@@ -1,0 +1,139 @@
+#!/bin/bash
+# The whole program with throwaway keys: a build that answers its own prompts, a private sshd and
+# the real ssh and ssh-add. Touches nothing outside a temporary folder.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+swift build --build-path .build-testing -Xswiftc -DWARD_TESTING --product ward --quiet
+W=$PWD/.build-testing/debug/ward
+T=$(mktemp -d /tmp/ward-e2e.XXXX)
+export WARD_HOME=$T/w
+pids=()
+trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null; rm -rf "$T"' EXIT
+fails=0
+ok() { if [[ "$2" == *"$3"* ]]; then echo "ok    $1"; else echo "FAIL  $1: got [$2], wanted [$3]"; fails=1; fi; }
+serve() { "$W" serve "$@" >"$T/out" 2>"$T/prompts" & pids+=($!); SERVER=$!; for _ in $(seq 100); do [ -S "$WARD_HOME/ward.sock" ] && "$W" status >/dev/null 2>&1 && return; sleep 0.1; done; cat "$T/out" "$T/prompts"; exit 1; }
+stop() { kill "$SERVER"; wait "$SERVER" 2>/dev/null || true; }
+
+ok "version" "$("$W" version)$("$W" --version)" "ward built from sourceward built from source"
+ok "not set up says so" "$("$W" status 2>&1 || true)" "ward init"
+CODE=$("$W" init | grep -E '^ +[0-9A-Z]{4}-' | tr -d ' ')
+ok "recovery code" "${#CODE}" 39
+ok "not running says so" "$("$W" status 2>&1 || true)" "not running"
+serve
+ok "second server is refused" "$("$W" serve 2>&1 || true)" "running already"
+
+ssh-keygen -q -t ed25519 -N '' -C one -f "$T/k1"; ssh-keygen -q -t rsa -b 3072 -N '' -C two -f "$T/k2"
+ok "add a key" "$("$W" add "$T/k1" one --global)" "Added one to global: ssh-ed25519"
+ok "add an RSA key" "$("$W" add "$T/k2" two --global --always)" "ssh-rsa"
+ok "public key" "$("$W" pub one)" "$(cut -d' ' -f2 "$T/k1.pub")"
+rm "$T/k1" "$T/k2"
+
+export SSH_AUTH_SOCK=$WARD_HOME/agent.sock
+ok "ssh-add lists them" "$(ssh-add -l)" "(RSA)"
+ok "ssh-add cannot remove them" "$(ssh-add -D 2>&1 || true)" "ailed"
+
+ssh-keygen -q -t ed25519 -N '' -f "$T/host"
+PORT=$((20000 + RANDOM % 20000))
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s\nAuthorizedKeysFile %s\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' $PORT "$T/host" "$T/authorized" >"$T/sshd"
+printf '[127.0.0.1]:%s %s\n' $PORT "$(cat "$T/host.pub")" >"$T/known"
+/usr/sbin/sshd -D -e -f "$T/sshd" 2>"$T/sshd.log" & pids+=($!)
+for _ in $(seq 50); do nc -z 127.0.0.1 $PORT 2>/dev/null && break; sleep 0.1; done
+login() { ssh -F none -o UserKnownHostsFile="$T/known" -o GlobalKnownHostsFile=/dev/null -o IdentityFile=none -o BatchMode=yes -p $PORT 127.0.0.1 echo logged-in-ok 2>&1 || true; }
+"$W" lock >/dev/null
+cp "$T/k1.pub" "$T/authorized"; ok "ssh logs in from locked (Ed25519)" "$(login)" "logged-in-ok"
+ok "the prompt names ssh and the key" "$(tail -1 "$T/prompts")" 'sign in with "one" (ssh'
+cp "$T/k2.pub" "$T/authorized"; ok "ssh logs in (RSA, always asks)" "$(login)" "logged-in-ok"
+ok "its prompt says once" "$(tail -1 "$T/prompts")" "this once"
+
+printf 'TOKEN=hunter2\nPLAIN="a b"\n' >"$T/.env"; "$W" set --file "$T/.env" --global >/dev/null
+ok "run gives the variables" "$("$W" run -- sh -c 'echo "$TOKEN/$PLAIN"')" "hunter2/a b"
+ok "run keeps the exit code" "$("$W" run -- sh -c 'exit 7' || echo $?)" 7
+echo prod | "$W" set KEY --set prod --space other >/dev/null
+ok "another space's set by name" "$("$W" run --set prod --space other -- sh -c 'echo $KEY')" "prod"
+ok "and only when asked for" "$("$W" run --set prod -- true 2>&1 || true)" "no variables named prod"
+ok "ls shows names" "$("$W" ls)" "TOKEN"
+ok "ls marks what always asks" "$("$W" ls)" "always asks"
+ok "ls --json" "$("$W" ls --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" 4
+ok "get" "$("$W" get TOKEN)" "hunter2"
+code() { local c=0; "$@" >/dev/null 2>&1 || c=$?; echo "exit $c"; }
+asked() { grep -c PROMPT "$T/prompts" || true; }
+"$W" lock >/dev/null; before=$(asked)
+ok "ls NAME, while locked" "$(code "$W" ls TOKEN --global --set default)$("$W" ls TOKEN)" "TOKEN"
+if "$W" ls TOKEN | grep -q PLAIN; then echo "FAIL  ls NAME shows others"; fails=1; fi
+ok "ls NAME, of none" "$(code "$W" ls NOPE --global)" "exit 3"
+ok "a key is not a variable" "$(code "$W" ls one)$(code "$W" ls one --set default)" "exit 0exit 3"
+ok "get, of none" "$(code "$W" get NOPE --global)" "exit 3"
+ok "none of those asked" "$(asked)" "$before"
+ok "get with an unlock adds nothing" "$("$W" get PLAIN --use-unlock --global | xxd -p)" "$(printf 'a b' | xxd -p)"
+"$W" get TOKEN --use-unlock >/dev/null; ok "and asks once" "$(( $(asked) - before ))" 1
+ok "a whole set at once" "$("$W" get --use-unlock --global --json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin).items()))')" "[('PLAIN', 'a b'), ('TOKEN', 'hunter2')]"
+ok "ls --json has what programs use" "$("$W" ls --json | python3 -c 'import json,sys; print([sorted(i) for i in json.load(sys.stdin) if i["kind"]=="env"][0])')" "['always', 'kind', 'name', 'space', 'updated', 'variables']"
+ok "options may come first" "$(code "$W" --space nowhere get TOKEN)" "exit 3"
+bash -c 'exec -a swamp bash -c "$0 get TOKEN --global >/dev/null; true"' "$W"; ok "the prompt names swamp" "$(tail -1 "$T/prompts")" "swamp"
+ok "a value on the command line is refused" "$("$W" set A=b 2>&1 || true)" "Leave the value out"
+printf '1\n2\n' | "$W" set EXTRA1 EXTRA2 --global >/dev/null
+ok "rm one variable" "$("$W" rm EXTRA1 --global)$("$W" run -- sh -c 'echo "/${EXTRA1-gone}/$EXTRA2"')" "/gone/2"
+ok "always off" "$("$W" update two --no-always)$("$W" ls)" "global/two asks only while global is locked"
+if "$W" ls | grep 'two ' | grep -q always; then echo "FAIL  still always asks"; fails=1; fi
+ok "always on" "$("$W" update one --always)$("$W" ls | grep 'one ')" "always asks"
+ok "always for a set" "$("$W" update --set prod --space other --always)" "other/prod asks every time"
+ok "a variable's name points to its set" "$("$W" update TOKEN --always 2>&1 || true)" "ward update --set default"
+ok "update needs to know what" "$("$W" update one 2>&1 || true)" "--always or --no-always"
+"$W" update one --no-always >/dev/null; "$W" update --set prod --space other --no-always >/dev/null
+ok "rename a key" "$("$W" rename two second)$("$W" pub second)" "Renamed global/two to second.ssh-rsa"
+ok "its prompt says so" "$(tail -1 "$T/prompts")" "RENAME the SSH key global/two to second"
+ok "ssh lists the new name" "$(ssh-add -l)" "second (RSA)"
+ok "ssh logs in after the rename" "$(login)" "logged-in-ok"
+ok "the old name is gone" "$("$W" rename two third 2>&1 || true)" "no key named two in"
+ok "rename refuses a taken name" "$("$W" rename second one 2>&1 || true)" "has a key named one already"
+ok "rename needs both names" "$(code "$W" rename second)" "exit 2"
+"$W" rename second two >/dev/null
+ok "rm a key" "$("$W" rm two --global)$("$W" pub two 2>&1 || true)" "no key named two"
+ok "rm a set" "$("$W" rm --set prod --space other)" "Removed the set prod"
+if "$W" ls | grep -q hunter2; then echo "FAIL  ls shows a value"; fails=1; fi
+ok "the log has it" "$("$W" log 200)" "signed"
+ok "watch" "$("$W" watch | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["pending"], list(d["unlocked"]))')" "[] ['global']"
+ok "mobile --check" "$("$W" mobile --check)" "ward-phone-v1"
+ok "phone --check, its name before" "$("$W" phone --check)" "ward-phone-v1"
+ok "a phone sees the state" "$(echo '{"kind":"watch"}' | "$W" phone)" '"paired":false'
+ok "one that is not paired gets no further" "$(printf '{"kind":"offer"}\nnonsense\n' | "$W" phone)" "not paired"
+ok "no phone wants them" "$("$W" push)" "No phone wants"
+ok "push off" "$("$W" push off)" "sends no notifications"
+ok "push while off" "$("$W" push 2>&1 || true)" "are off on this Mac"
+ok "a relay needs https" "$("$W" push on --relay http://example.com 2>&1 || true)" "starts with https"
+ok "push on" "$("$W" push on)" "can send notifications"
+ok "unpair needs a phone" "$("$W" unpair "Test device" 2>&1 || true)" "No phone named"
+ok "a copy has everything" "$(cmp "$WARD_HOME/keyring.json" "$(ls "$WARD_HOME"/copies/*.json | tail -1)" && echo same)" "same"
+if grep -rqs hunter2 "$WARD_HOME"; then echo "FAIL  a value is on disk"; fails=1; else echo "ok    no value on disk"; fi
+mkdir "$T/usb"
+ok "back up" "$("$W" backup "$T/usb")" "Backed up"
+B=$(ls "$T"/usb/ward-*.json)
+ok "the recovery code opens the backup" "$(echo "$CODE" | "$W" backup --check "$B")" "global/one"
+ok "another code does not" "$(echo "${CODE//[2-9]/A}" | "$W" backup --check "$B" 2>&1 || true)" "recovery code"
+ok "a backup never replaces what is there" "$(echo "$CODE" | "$W" recover --from "$B" 2>&1 || true)" "set up already"
+ok "a new Mac from the backup" "$(echo "$CODE" | WARD_HOME=$T/w2 "$W" recover --from "$B")" "Everything is back"
+stop
+WARD_HOME=$T/w2 serve
+ok "has the variables" "$(WARD_HOME=$T/w2 "$W" run -- sh -c 'echo $TOKEN')" "hunter2"
+ok "and the key" "$(WARD_HOME=$T/w2 "$W" pub one)" "$(cut -d' ' -f2 "$T/k1.pub")"
+stop
+
+export WARD_TEST_ANSWER=no; serve; unset WARD_TEST_ANSWER
+cp "$T/k1.pub" "$T/authorized"; ok "refusing stops ssh" "$(login)" "ermission denied"
+ok "and run" "$("$W" run -- true 2>&1 || true)" "Refused"
+ok "refused has its code" "$(code "$W" get TOKEN --use-unlock --global)" "exit 4"
+ok "but ls does not ask" "$(code "$W" ls TOKEN --global)" "exit 0"
+stop
+export WARD_TEST_ANSWER=locked; serve; unset WARD_TEST_ANSWER
+ok "a locked Mac without a phone gives up at once" "$(code "$W" get TOKEN --use-unlock --global)" "exit 6"; stop
+ok "not running has its code" "$(code "$W" get TOKEN --global)$(code "$W" ls TOKEN)$(code "$W" ls)" "exit 7exit 7exit 7"
+serve --no-prompt --hold 1s; ok "nobody answering has its code" "$(code "$W" get TOKEN --use-unlock --global)" "exit 5"; stop
+
+echo '{' >"$WARD_HOME/keyring.json"
+ok "a damaged keyring says what to do" "$("$W" serve 2>&1 || true)" "recover --from-copy"
+ok "recover from a copy" "$(echo "$CODE" | "$W" recover --from-copy)" "can unlock Ward again"
+serve; ok "it is all there" "$("$W" pub one)" "$(cut -d' ' -f2 "$T/k1.pub")"; stop
+serve
+ok "everything is back" "$("$W" run -- sh -c 'echo $TOKEN')" "hunter2"
+"$W" status
+exit $fails

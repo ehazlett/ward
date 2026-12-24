@@ -1,0 +1,306 @@
+import Darwin
+import Foundation
+
+/// A Unix socket only this user can use, with a thread per connection.
+final class SocketServer {
+    private let fd: Int32
+    let path: String
+
+    init(path: String, _ handle: @escaping (Connection) -> Void) throws {
+        self.path = path
+        if let live = try? Connection(to: path) { live.close(); throw WardError("Ward is running already.") }
+        unlink(path)
+        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let bound = try Self.address(path) { bind(fd, $0, $1) }
+        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0 else {
+            throw WardError("Could not listen on \(path): \(String(cString: strerror(errno)))")
+        }
+        Thread.detachNewThread { [fd] in
+            while true {
+                let c = accept(fd, nil, nil)
+                if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; if errno == EMFILE { sleep(1); continue }; return }
+                var uid: uid_t = 0, gid: gid_t = 0
+                guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { close(c); continue }
+                Thread.detachNewThread { let link = Connection(fd: c); handle(link); link.close() }
+            }
+        }
+    }
+
+    func stop() { shutdown(fd, SHUT_RDWR); close(fd); unlink(path) }
+
+    static func address<T>(_ path: String, _ use: (UnsafePointer<sockaddr>, socklen_t) -> T) throws -> T {
+        var a = sockaddr_un()
+        a.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: a.sun_path) else { throw WardError("The socket's path is too long: \(path)") }
+        withUnsafeMutableBytes(of: &a.sun_path) { $0.copyBytes(from: bytes) }
+        return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { use($0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    }
+}
+
+/// One end of a socket.
+final class Connection {
+    private let fd: Int32
+    init(fd: Int32) {
+        self.fd = fd
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    }
+    convenience init(to path: String) throws {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard try SocketServer.address(path, { connect(fd, $0, $1) }) == 0 else {
+            Darwin.close(fd)
+            throw WardError("Ward is not running. Start it with: ward install", .notRunning)
+        }
+        self.init(fd: fd)
+    }
+    func close() { Darwin.close(fd) }
+
+    /// The process at the other end.
+    var peer: Int32 {
+        var pid: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : 0
+    }
+
+    func read(_ count: Int) -> Data? {
+        var out = Data(count: count), at = 0
+        while at < count {
+            let n = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + at, count - at) }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return nil }
+            at += n
+        }
+        return out
+    }
+    @discardableResult func write(_ data: Data) -> Bool {
+        var at = 0
+        while at < data.count {
+            let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + at, data.count - at) }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return false }
+            at += n
+        }
+        return true
+    }
+
+    /// Messages both sockets use: a length, then that many bytes.
+    func message(limit: Int) -> Data? {
+        guard let head = read(4) else { return nil }
+        var r = WireReader(head)
+        guard let n = try? Int(r.uint32()), n > 0, n <= limit else { return nil }
+        return read(n)
+    }
+    @discardableResult func send(_ body: Data) -> Bool {
+        var w = WireWriter()
+        w.string(body)
+        return write(w.data)
+    }
+}
+
+/// The ssh-agent protocol (draft-miller-ssh-agent): it lists and signs, and nothing else. Keys are
+/// listed while locked, as they are public, so ssh asks only for the one a server takes.
+enum AgentProtocol {
+    static let failure = Data([5]), limit = 256 * 1024
+
+    static func serve(_ link: Connection, _ broker: Broker) {
+        var known: Caller?
+        while let message = link.message(limit: limit) {
+            let caller = known ?? Caller.of(pid: link.peer)
+            known = caller
+            link.send(answer(message, broker, caller))
+        }
+    }
+
+    static func answer(_ message: Data, _ broker: Broker, _ caller: Caller) -> Data {
+        var r = WireReader(message), w = WireWriter()
+        do {
+            switch try r.byte() {
+            case 11: // SSH_AGENTC_REQUEST_IDENTITIES
+                let keys = broker.sshKeys(for: caller)
+                w.byte(12); w.uint32(UInt32(keys.count))
+                for k in keys { w.string(k.publicKey ?? Data()); w.string(k.name) }
+                return w.data
+            case 13: // SSH_AGENTC_SIGN_REQUEST
+                let key = try r.string(), data = try r.string(), flags = try r.uint32()
+                w.byte(14); w.string(try broker.sign(data, with: key, flags: flags, for: caller))
+                return w.data
+            default: return failure
+            }
+        } catch { return failure }
+    }
+}
+
+/// What the ward command, Herdr and a phone say to the broker, as JSON.
+public struct Request: Codable {
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush }
+    public var verb: Verb
+    /// A key's or a variable's name.
+    public var name: String?
+    /// For rename: the name to give it.
+    public var to: String?
+    /// The set of variables meant; "default" when nil.
+    public var set: String?
+    public var space: String?
+    public var id: String?
+    public var seconds: Double?
+    public var since: Int?
+    public var always: Bool?
+    public var data: Data?
+    public var values: [String: String]?
+    /// For show: whether an unlock is enough, as it is for `variables`.
+    public var useUnlock: Bool?
+    /// For removeMac: whether it keeps its keys.
+    public var keep: Bool?
+    public var phone: Phone.Ask?
+    public init(_ verb: Verb) { self.verb = verb }
+}
+
+public struct Reply: Codable {
+    public struct Listed: Codable { public var name: String; public var space: String; public var kind: Item.Kind; public var always: Bool
+        public var fingerprint: String?; public var type: String?; public var publicKey: Data?; public var variables: [String]; public var updated: Date }
+    public struct Status: Codable { public var space: String?; public var spaces: [String]; public var unlocked: [String: Double]; public var devices: [String]
+        public var copies: String; public var agentSocket: String
+        /// What the person should know about syncing: files not used, and changes that gave way. Nil when
+        /// this Mac does not sync.
+        public var sync: [String]?
+        /// The version that starts once Ward is locked, when the app was replaced.
+        public var update: String? }
+    /// `unlocked` is the seconds each open space has left.
+    public struct Watched: Codable { public var version: Int; public var pending: [Pending]; public var unlocked: [String: Double]; public var spaces: [String] }
+    /// `problems` is why the other Macs may not know yet.
+    public struct Removed: Codable { public var mac: String; public var own: Bool; public var problems: [String] }
+    public var removed: Removed?
+    public var error: String?
+    public var kind: WardError.Kind?
+    public var watched: Watched?
+    public var status: Status?
+    public var items: [Listed]?
+    public var pending: [Pending]?
+    public var values: [String: String]?
+    public var spaces: [String]?
+    public var log: [Broker.Entry]?
+    public var phone: Phone.Answer?
+    public init() {}
+}
+
+enum Control {
+    static let limit = 4 * 1024 * 1024
+
+    static func serve(_ link: Connection, _ broker: Broker) {
+        while let message = link.message(limit: limit) {
+            var reply = Reply()
+            do {
+                let q = try JSONDecoder.stable.decode(Request.self, from: message)
+                // Herdr watches all the time, so that is not worth finding out who it is.
+                if q.verb == .watch { reply.watched = broker.watch(since: q.since, seconds: q.seconds ?? 0, for: link.peer) }
+                else if q.verb == .phone, let ask = q.phone { reply.phone = try broker.answer(ask, pid: link.peer) }
+                else { reply = try answer(q, broker, Caller.of(pid: link.peer)) }
+            }
+            catch let e as WardError { (reply.error, reply.kind) = (e.message, e.kind) }
+            catch { reply.error = "Ward could not do that: \(error.localizedDescription)" }
+            guard let out = try? JSONEncoder.stable.encode(reply), link.send(out) else { return }
+        }
+    }
+
+    static func listed(_ item: Item, _ space: String) -> Reply.Listed {
+        .init(name: item.name, space: space, kind: item.kind, always: item.always, fingerprint: item.publicKey.map(SSHKey.fingerprint),
+              type: item.publicKey.map(SSHKey.type), publicKey: item.publicKey, variables: item.variables, updated: item.updated)
+    }
+
+    /// What `ward run SET -- COMMAND` runs.
+    static func command(_ caller: Caller) -> String {
+        caller.command.range(of: " -- ").map { String(caller.command[$0.upperBound...]) } ?? caller.command
+    }
+
+    static func answer(_ q: Request, _ broker: Broker, _ caller: Caller) throws -> Reply {
+        var r = Reply()
+        func name() throws -> String { guard let n = q.name, !n.isEmpty else { throw WardError("A name is needed.") }; return n }
+        // Where something is changed: the space told, else those in reach, this one's before the global one.
+        func places() -> [String] { q.space.map { [$0] } ?? broker.reach(of: caller).map(\.name).sorted { $0 != Space.global && $1 == Space.global } }
+        // Where something is added: the space asked from, unless told, else the global one.
+        let place = q.space ?? caller.candidates.first { c in broker.spaces.contains { $0.name == c } } ?? caller.candidates.last ?? Space.global
+        switch q.verb {
+        case .status:
+            r.status = .init(space: caller.space, spaces: broker.spaces.map(\.name), unlocked: broker.unlocked, devices: broker.devices.map(\.name),
+                             copies: broker.copies, agentSocket: broker.home.agentSocket, sync: broker.syncs ? broker.syncProblems + broker.clashes : nil, update: broker.update)
+        case .pending: r.pending = broker.pending
+        case .watch: r.watched = broker.watch(since: q.since, seconds: q.seconds ?? 0, for: caller.pid)
+        case .unlock: r.spaces = try broker.unlock(q.space, seconds: q.seconds, for: caller)
+        case .lock: broker.lockNow(q.space, for: caller)
+        case .approve: try broker.approve(q.id ?? "")
+        case .deny: try broker.deny(q.id ?? "")
+        case .list: r.items = try broker.list(q.name, set: q.set, space: q.space).map { listed($0.item, $0.space) }
+        case .addKey: r.items = [listed(try broker.addKey(name: name(), wire: q.data ?? Data(), space: place, always: q.always ?? false, for: caller), place)]
+        case .setVariables: r.items = [listed(try broker.setVariables(q.values ?? [:], set: q.set ?? "default", space: place, always: q.always, for: caller), place)]
+        case .variables: r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "run \"\(plain(command(caller), max: 100))\"")
+        case .show:
+            r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "SHOW \(q.name.map { plain($0, max: 60) } ?? "the values")",
+                                            once: q.useUnlock != true, one: q.name)
+        case .update:
+            // Without a space named: this one's, or else the global one's.
+            let kind: Item.Kind = q.name == nil ? .env : .ssh, wanted = q.name ?? q.set ?? "default"
+            let places = places()
+            let all = broker.items.filter { places.contains($0.space) }
+            guard let to = places.first(where: { p in all.contains { $0.space == p && $0.item.kind == kind && $0.item.name == wanted } }) else {
+                if let n = q.name, let set = all.first(where: { $0.item.variables.contains(n) })?.item.name {
+                    throw WardError("Variables ask as a set, and \(plain(n, max: 60)) is in \(set). For all of it: ward update --set \(set)")
+                }
+                throw WardError("There is no \(kind == .ssh ? "key" : "set") named \(plain(wanted, max: 60)) in \(places.map { plain($0, max: 80) }.joined(separator: " or ")).")
+            }
+            r.items = [listed(try broker.setAlways(q.always ?? true, name: wanted, kind: kind, space: to, for: caller), to)]
+        case .rename:
+            guard let new = q.to else { throw WardError("A new name is needed.") }
+            let old = try name(), places = places(), all = broker.items
+            guard let to = places.first(where: { p in all.contains { $0.space == p && $0.item.kind == .ssh && $0.item.name == old } }) else {
+                throw WardError("There is no key named \(plain(old, max: 60)) in \(places.map { plain($0, max: 80) }.joined(separator: " or ")).", .notFound)
+            }
+            r.items = [listed(try broker.renameKey(old, to: new, space: to, for: caller), to)]
+        case .removeMac:
+            guard let keep = q.keep else { throw WardError("Say whether it keeps its keys.") }
+            let gone = try broker.removeMac(q.name, keep: keep, for: caller)
+            r.removed = .init(mac: gone.device.name, own: gone.own, problems: gone.own ? [] : broker.whenSynced())
+            r.items = gone.items.map { listed($0.item, $0.space) }
+        case .remove:
+            // A name alone is a key or a variable; with a set, it is that set's variable, or the set itself.
+            let here = broker.items.filter { $0.space == place }.map(\.item)
+            guard let name = q.name else {
+                guard let set = q.set else { throw WardError("A name is needed.") }
+                try broker.remove(set, kind: .env, space: place, for: caller)
+                break
+            }
+            let isKey = q.set == nil && here.contains { $0.kind == .ssh && $0.name == name }
+            let isVariable = here.contains { $0.kind == .env && $0.name == q.set ?? "default" && $0.variables.contains(name) }
+            if isKey && isVariable { throw WardError("\(name) is both a key and a variable. For the variable, add --set default.") }
+            if isKey { try broker.remove(name, kind: .ssh, space: place, for: caller) }
+            else { try broker.removeVariable(name, set: q.set ?? "default", space: place, for: caller) }
+        case .phone: throw WardError("The phone's request is missing.")
+        case .testPush: r.values = try broker.testPush()
+        case .unpair: try broker.unpair(name(), for: caller)
+        case .sync: try broker.syncNow(); r.status = try answer(Request(.status), broker, caller).status
+        case .startSync:
+            try broker.startSync(for: caller)
+            r = try answer(Request(.sync), broker, caller)
+        case .log: r.log = broker.log(last: Int(q.seconds ?? 20))
+        }
+        return r
+    }
+}
+
+/// Asks a running broker.
+public struct Client {
+    private let link: Connection
+    public init(_ home: Home) throws {
+        guard home.exists else { throw WardError("Ward is not set up yet. Run: ward init", .notRunning) }
+        link = try Connection(to: home.controlSocket)
+    }
+    /// Asks and gives the answer as it is, an error in it included.
+    func exchange(_ q: Request) throws -> Reply {
+        guard link.send(try JSONEncoder.stable.encode(q)), let answer = link.message(limit: Control.limit) else { throw WardError("Ward stopped answering.", .notRunning) }
+        return try JSONDecoder.stable.decode(Reply.self, from: answer)
+    }
+    public func ask(_ q: Request) throws -> Reply {
+        let r = try exchange(q)
+        if let e = r.error { throw WardError(e, r.kind ?? .other) }
+        return r
+    }
+}

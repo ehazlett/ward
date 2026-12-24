@@ -1,0 +1,1011 @@
+import CryptoKit
+import Foundation
+
+/// A request waiting for a person.
+public struct Pending: Codable, Equatable {
+    public var id: String
+    public var caller: Caller
+    /// What it would do: `sign in with "work"`.
+    public var purpose: String
+    public var spaces: [String]
+    /// It is asked for on its own, and leaves nothing unlocked.
+    public var once: Bool
+    /// How long saying yes unlocks the spaces for.
+    public var seconds: Double
+    public var since: Date
+}
+
+/// Holds the secrets, and lets them be used only while a person has said so.
+///
+/// An unlocked space is its key in memory with a time to drop it. A request that needs a locked one
+/// waits, is put to the person, and carries on, or fails when they refuse or nobody answers.
+public final class Broker {
+    public struct Options {
+        /// How long an unlock lasts.
+        public var unlock: Double = 3600
+        /// How long a request waits for an answer.
+        public var hold: Double = 120
+        /// Ask through Touch ID as soon as something waits, unless something is watching (Herdr),
+        /// which shows the request first and approves it over the control socket. Off, never by itself.
+        public var prompts = true
+        /// How long a request waits before paired phones are told of it. At once when Touch ID can't ask.
+        public var tell: Double = 10
+        /// How soon Touch ID is tried again after it could not ask.
+        public var retry: Double = 5
+        public init() {}
+    }
+    static let longest: Double = 12 * 3600
+    private var _update: String?
+
+    private final class Waiting {
+        let info: Pending, needs: [Space], ttl: Double?, deadline: Double
+        var keys: [String: SymmetricKey]?, failure: Error?, chosen: Bool
+        init(info: Pending, needs: [Space], ttl: Double?, deadline: Double, chosen: Bool) {
+            (self.info, self.needs, self.ttl, self.deadline, self.chosen) = (info, needs, ttl, deadline, chosen)
+        }
+        /// Only for Touch ID on this Mac, with this said: pairing a phone.
+        var here: String?
+        /// Why this Mac could not ask, while a phone still may, and when it tries again.
+        var stuck: (why: String, retry: Double)?
+        /// Phones were told of it.
+        var told = false
+        var settled: Bool { keys != nil || failure != nil }
+    }
+
+    let home: Home
+    private let options: Options
+    private let approver: Approver
+    private let cloud: Cloud?
+    private let syncing = DispatchQueue(label: "ward.sync")
+    private var _syncProblems: [String] = []
+    /// An exchange is waiting to begin.
+    private var queued = false
+    private var isErased = false
+    /// Called once this Mac's keys are erased. There is nothing left to serve then.
+    var onErase: () -> Void = {}
+    private var copyProblem: String?
+
+    private let lock = NSCondition()
+    private var ring: Keyring
+    private var open: [String: (key: SymmetricKey, until: Double)] = [:]
+    private var waiting: [Waiting] = []
+    private var asking: Waiting?
+    /// Spaces a person just refused, so ssh trying its next key does not ask again at once.
+    private var refused: [Set<String>: Double] = [:]
+    /// Grows with every change to what waits or is open, for `watch`. Starts at the time, so one
+    /// from before a restart is never taken for a current one.
+    private var version = Int(Date().timeIntervalSince1970 * 1000)
+    private var watchers = 0
+    private var watched = -Double.infinity
+    /// Unlocks put to phones and not yet answered. Each is answered once.
+    private var offers: [String: Offered] = [:]
+    private struct Offered { let key: P256.KeyAgreement.PrivateKey, device: Device, spaces: [Space], request: String?, seconds: Double, until: Double }
+    /// Where phones are told that something waits, by their device's id.
+    private var pushTo: [String: Push.Phone]
+    private let push: Push.Send
+    private let pushing = DispatchQueue(label: "ward.push", attributes: .concurrent)
+    /// One change to the keyring at a time.
+    private let writing = NSLock()
+
+    init(home: Home, approver: Approver, options: Options = Options(), cloud: Cloud? = nil, push: Push.Send? = nil) throws {
+        self.home = home
+        self.approver = approver
+        self.options = options
+        self.cloud = cloud
+        self.push = push ?? Push.Relay(home: home).send
+        pushTo = Push.load(Push.phonesFile(home)) ?? [:]
+        ring = try home.load()
+        copy(ring)
+        Thread.detachNewThread { [weak self] in while let self { self.askNext() } }
+        Thread.detachNewThread { [weak self] in while self != nil { Thread.sleep(forTimeInterval: 1); self?.expire() } }
+    }
+
+    // MARK: setting up
+
+    /// Makes a keyring with a global space. Returns the recovery code, which is kept nowhere.
+    static func setUp(home: Home, device: Device) throws -> String {
+        guard !home.exists else { throw WardError("Ward is set up already, in \(home.url.path).") }
+        try home.create()
+        let code = Crypto.newRecoveryCode()
+        var ring = Keyring()
+        ring.devices = [device, Device(id: Crypto.newID(), name: "Recovery code", kind: .recovery,
+                                       publicKey: try Crypto.recoveryKey(code).publicKey.x963Representation, handle: nil, added: Date())]
+        let (space, key) = try newSpace(Space.global, for: ring.devices)
+        ring.spaces = [space]
+        ring.me = device.id
+        ring.devicesTag = try Crypto.devicesTag(ring.devices, global: key)
+        try home.save(ring)
+        return code
+    }
+
+    /// Opens everything with the recovery code and gives it to `device`, in place of this Mac's old one.
+    static func recover(home: Home, code: String, device: Device) throws {
+        try recover(home.load(), home: home, code: code, device: device)
+    }
+
+    /// The key of each space, by its id.
+    static func open(_ ring: Keyring, code: String) throws -> [String: SymmetricKey] {
+        guard let recovery = ring.devices.first(where: { $0.kind == .recovery }) else { throw WardError("This keyring has no recovery code.") }
+        let secret = try Crypto.recoveryKey(code)
+        guard secret.publicKey.x963Representation == recovery.publicKey else { throw WardError("That is not this keyring's recovery code.") }
+        var keys: [String: SymmetricKey] = [:]
+        for s in ring.spaces {
+            guard let w = s.wraps[recovery.id] else { throw WardError("The recovery code cannot open \(s.name).") }
+            keys[s.id] = try Crypto.unwrap(w, space: s.id, device: recovery.id, with: secret)
+        }
+        guard let global = ring.space(named: Space.global), try Crypto.ownDevicesAreGenuine(ring, global: keys[global.id]!) else {
+            throw WardError("The list of devices was changed outside Ward.")
+        }
+        return keys
+    }
+
+    /// `elsewhere`: the keyring is a copy that may be another Mac's. Where Macs sync, that one stays.
+    static func recover(_ from: Keyring, home: Home, code: String, device: Device, elsewhere: Bool = false) throws {
+        var ring = from
+        let keys = try open(ring, code: code)
+        try home.create()
+        let old = ring.sync == nil ? ring.devices.filter { $0.kind == device.kind }.map(\.id) : elsewhere ? [] : [ring.me].compactMap { $0 }
+        try Sync.admit(device, to: &ring, keys: keys, replacing: Set(old))
+        try home.save(ring)
+    }
+
+    /// Sets this Mac up with the keyring other Macs sync, beside them.
+    static func join(home: Home, cloud: Cloud, code: String, device: Device) throws {
+        guard !home.exists else { throw WardError("Ward is set up already, in \(home.url.path). Move its keyring.json away first.") }
+        let ring = try Sync.join(cloud.fetch(), code: code, device: device)
+        try home.create()
+        try home.save(ring)
+    }
+
+    private static func newSpace(_ name: String, for devices: [Device]) throws -> (Space, SymmetricKey) {
+        let key = SymmetricKey(size: .bits256)
+        var space = Space(id: Crypto.newID(), name: name, wraps: [:], created: Date())
+        space.check = Crypto.check(key, space: space.id)
+        for d in devices { space.wraps[d.id] = try Crypto.wrap(key, space: space.id, for: d) }
+        return (space, key)
+    }
+
+    // MARK: asking
+
+    /// The keys of `needs`, once a person has allowed it. `once` asks even when they are open, and
+    /// leaves them as they were.
+    private func authorize(_ needs: [Space], for caller: Caller, purpose: String, once: Bool = false, ttl: Double? = nil,
+                           quietly: Bool = false, here: String? = nil) throws -> [String: SymmetricKey] {
+        lock.lock()
+        defer { lock.unlock() }
+        dropExpired()
+        if !once, ttl == nil, let keys = held(needs) { return keys }
+        let ids = Set(needs.map(\.id))
+        if let until = refused[ids], until > uptime(), quietly { throw WardError("Refused.", .denied) }
+        let info = Pending(id: String(Crypto.newID().prefix(8)), caller: caller, purpose: purpose, spaces: Self.names(needs), once: once,
+                           seconds: min(ttl ?? options.unlock, Self.longest), since: Date())
+        // Someone who asks to unlock has said what for: that goes straight to Touch ID.
+        let mine = Waiting(info: info, needs: needs, ttl: ttl, deadline: uptime() + options.hold,
+                           chosen: options.prompts && (ttl != nil || here != nil || !isWatched))
+        mine.here = here
+        waiting.append(mine)
+        changed()
+        while !mine.settled {
+            let left = mine.deadline - uptime()
+            if left <= 0 {
+                mine.failure = WardError("Nobody answered in \(Int(options.hold)) seconds." + (mine.stuck.map { " This Mac could not ask: \($0.why)" } ?? ""), .timedOut)
+                break
+            }
+            if caller.pid > 0, kill(caller.pid, 0) != 0, errno == ESRCH { mine.failure = WardError("What asked is gone."); break }
+            if options.prompts, !mine.chosen, !isWatched { mine.chosen = true; lock.broadcast() } // Herdr went away.
+            if !mine.told, here == nil, mine.stuck != nil || options.hold - left >= options.tell { tellPhones(mine, left: left) }
+            lock.wait(until: Date(timeIntervalSinceNow: min(left, 1)))
+        }
+        waiting.removeAll { $0 === mine }
+        changed()
+        if asking === mine { approver.cancel() } // It gave up, or was answered elsewhere.
+        if let failure = mine.failure {
+            note(failure is Refusal ? "refused" : "failed", caller, purpose)
+            if failure is Refusal { throw WardError("Refused.", .denied) }
+            throw failure
+        }
+        if let removal = ring.sync?.leaving, removal.isGenuine(mine.keys!, in: ring) == true {
+            if !removal.keep { eraseNow(); throw Self.erased }
+            DispatchQueue.global().async { self.exchange() } // It becomes a keyring by itself. `lock` is held here.
+        }
+        return mine.keys!
+    }
+
+    private func held(_ needs: [Space]) -> [String: SymmetricKey]? {
+        var out: [String: SymmetricKey] = [:]
+        for s in needs { guard let k = open[s.id]?.key else { return nil }; out[s.id] = k }
+        return out
+    }
+
+    /// Puts one waiting request to the person at a time.
+    private func askNext() {
+        lock.lock()
+        guard let next = waiting.first(where: { $0.chosen && !$0.settled && ($0.stuck?.retry ?? 0) <= uptime() }) else {
+            lock.wait(until: Date(timeIntervalSinceNow: 1))
+            lock.unlock()
+            return
+        }
+        asking = next
+        let device = ring.own
+        lock.unlock()
+
+        let ttl = next.info.seconds
+        let names = next.info.spaces.joined(separator: " and ")
+        let reason = next.here ?? (next.ttl != nil
+            ? "unlock \(names) for \(Self.duration(ttl))" + (next.info.caller.agent == nil && next.info.caller.through == nil ? "" : ", asked for by \(next.info.caller.who)")
+            : "let \(next.info.caller.who) \(next.info.purpose)" + (next.info.once ? ", this once" : ". This unlocks \(names) for \(Self.duration(ttl))"))
+        let answer = Result { () throws -> [String: SymmetricKey] in
+            guard let device else { throw WardError("No device here can unlock. Run: ward recover") }
+            return try approver.release(next.needs, for: device, reason: reason)
+        }
+
+        lock.lock()
+        asking = nil
+        switch answer {
+        case .success(let keys):
+            guard !next.settled else { break } // It gave up while the finger was on its way.
+            allow(next, with: keys)
+        case .failure(let error):
+            guard !next.settled else { break } // Taken down: it was answered elsewhere, or gave up.
+            if error is Unavailable, next.here == nil, phoneCanOpen(next.needs) {
+                next.stuck = (error.localizedDescription, uptime() + options.retry)
+                break
+            }
+            // Not a no, but Touch ID that could not ask, or could not open anything.
+            next.failure = error is Refusal ? error : WardError(error.localizedDescription, .cannotAsk)
+            if error is Refusal {
+                let ids = Set(next.needs.map(\.id))
+                refused[ids] = uptime() + 5
+                for w in waiting where !w.settled && !w.info.once && Set(w.needs.map(\.id)) == ids { w.failure = Refusal() }
+            }
+        }
+        changed()
+        lock.unlock()
+    }
+
+    private func phoneCanOpen(_ needs: [Space]) -> Bool {
+        ring.present.contains { d in d.kind == .phone && needs.allSatisfy { $0.wraps[d.id] != nil } }
+    }
+
+    /// Lets a waiting request go on, and unlocks its spaces unless it was for once.
+    private func allow(_ w: Waiting, with keys: [String: SymmetricKey], from phone: String? = nil) {
+        w.keys = keys
+        if !w.info.once { unlock(w.needs, with: keys, seconds: w.info.seconds, for: w.info.caller, from: phone) }
+        else if let phone { note("approved", w.info.caller, "\(w.info.purpose), on \(phone)") }
+    }
+
+    private func unlock(_ spaces: [Space], with keys: [String: SymmetricKey], seconds: Double, for caller: Caller, from phone: String? = nil) {
+        for (id, key) in keys { open[id] = (key, uptime() + seconds) }
+        note("unlocked", caller, "\(spaces.map(\.name).joined(separator: " and ")) for \(Self.duration(seconds))" + (phone.map { ", on \($0)" } ?? ""))
+        for w in waiting where !w.settled && !w.info.once && w.ttl == nil { w.keys = held(w.needs) }
+    }
+
+    private func changed() { version += 1; lock.broadcast() }
+    private var isWatched: Bool { watchers > 0 || uptime() - watched < 3 }
+
+    /// What waits and what is open, as soon as that differs from `since`, or after `seconds`. While
+    /// something watches (and for a moment between two calls) requests are left for it to show. A
+    /// phone does not count: it may be in a pocket, so Touch ID still asks.
+    func watch(since: Int?, seconds: Double, for pid: Int32, isPhone: Bool = false) -> Reply.Watched {
+        lock.lock()
+        if !isPhone { watchers += 1 }
+        let deadline = uptime() + min(max(seconds, 0), 60)
+        while version == since, uptime() < deadline, pid <= 0 || kill(pid, 0) == 0 { lock.wait(until: Date(timeIntervalSinceNow: 0.5)) }
+        if !isPhone { watchers -= 1; watched = uptime() }
+        let at = version
+        lock.unlock()
+        return .init(version: at, pending: pending, unlocked: unlocked, spaces: spaces.map(\.name))
+    }
+
+    private func expire() { lock.withLock { dropExpired() } }
+    private func dropExpired() {
+        let now = uptime()
+        for (id, held) in open where held.until <= now || ring.space(id: id).map({ $0.check != nil && !Crypto.isKey(held.key, of: $0) }) == true { open[id] = nil; changed() }
+        refused = refused.filter { $0.value > now }
+        offers = offers.filter { $0.value.until > now }
+    }
+
+    static func duration(_ s: Double) -> String {
+        let n = Int(s.rounded())
+        func unit(_ v: Int, _ word: String) -> String { "\(v) \(word)\(v == 1 ? "" : "s")" }
+        if n >= 3600 { return n % 3600 < 60 ? unit(n / 3600, "hour") : "\(n / 3600)h \(n % 3600 / 60)m" }
+        return n >= 60 ? unit(n / 60, "minute") : unit(n, "second")
+    }
+
+    // MARK: the control socket's questions
+
+    public var pending: [Pending] { lock.withLock { waiting.filter { !$0.settled }.map(\.info) } }
+
+    /// Puts a waiting request to Touch ID. It approves nothing by itself.
+    public func approve(_ id: String) throws { try settle(id) { $0.chosen = true; $0.stuck?.retry = 0 } }
+    public func deny(_ id: String) throws { try settle(id) { $0.failure = Refusal() } }
+    private func settle(_ id: String, onPhone: Bool = false, _ change: (Waiting) -> Void) throws {
+        try lock.withLock {
+            change(try waitingRequest(id, onPhone: onPhone))
+            lock.broadcast()
+        }
+    }
+    private func waitingRequest(_ id: String, onPhone: Bool) throws -> Waiting {
+        guard let w = waiting.first(where: { $0.info.id == id && !$0.settled && !(onPhone && $0.here != nil) }) else {
+            throw WardError("Nothing waits with the id \(plain(id, max: 40)).")
+        }
+        return w
+    }
+
+    /// The version that starts once nothing is unlocked, when the app was replaced.
+    var update: String? {
+        get { lock.withLock { _update } }
+        set { lock.withLock { _update = newValue } }
+    }
+    /// Nothing is unlocked and nobody waits.
+    var isIdle: Bool { unlocked.isEmpty && pending.isEmpty }
+
+    /// Seconds each open space has left.
+    public var unlocked: [String: Double] {
+        lock.withLock {
+            dropExpired()
+            return Dictionary(open.compactMap { id, held in ring.space(id: id).map { ($0.name, held.until - uptime()) } }) { min($0, $1) }
+        }
+    }
+    /// One of each name.
+    public var spaces: [Space] { lock.withLock { ring.spaces.reduce(into: []) { all, s in if !all.contains(where: { $0.name == s.name }) { all.append(s) } } } }
+    private static func names(_ spaces: [Space]) -> [String] { spaces.map(\.name).reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
+    public var items: [(item: Item, space: String)] { lock.withLock { ring.items.map { i in (i, ring.space(id: i.space)?.name ?? "?") } } }
+    /// Without those taken out, which stay in the list itself until it can be vouched for again.
+    var devices: [Device] { lock.withLock { ring.present } }
+    /// How keeping copies of the keyring goes.
+    public var copies: String { lock.withLock { copyProblem } ?? "ok" }
+
+    /// Locks a space, or all of them.
+    public func lockNow(_ name: String?, for caller: Caller) {
+        lock.withLock {
+            if let name { ring.spaces(named: name).forEach { s in open = open.filter { !$0.key.hasPrefix(s.id) } } } else { open = [:] }
+            changed()
+            note("locked", caller, name ?? "everything")
+        }
+    }
+
+    /// The caller's own space, when Ward has one for it, then the global one.
+    func reach(of caller: Caller) -> [Space] {
+        lock.withLock {
+            let own = caller.candidates.lazy.map { self.ring.usable($0) }.first { !$0.isEmpty } ?? []
+            return (own + ring.usable(Space.global)).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        }
+    }
+
+    public func unlock(_ name: String?, seconds: Double?, for caller: Caller) throws -> [String] {
+        var needs = reach(of: caller)
+        if let name { needs = try known(name) + (name == Space.global ? [] : known(Space.global)) }
+        let ttl = seconds ?? options.unlock
+        guard ttl >= 1, ttl <= Self.longest else { throw WardError("An unlock lasts from a second to \(Self.duration(Self.longest)).") }
+        _ = try authorize(needs, for: caller, purpose: "use your secrets", ttl: ttl)
+        exchange() // What waited for this to be open.
+        return Self.names(needs)
+    }
+
+    /// The spaces of a name that this Mac can open: two while another Mac made one as well.
+    private func known(_ name: String) throws -> [Space] {
+        let (all, usable) = lock.withLock { (ring.spaces(named: name), ring.usable(name)) }
+        guard !all.isEmpty else { throw WardError("Ward has no space named \(plain(name, max: 60)).", .notFound) }
+        guard !usable.isEmpty else { throw WardError("\(plain(name, max: 60)) was made on another Mac, which has not let this one open it yet. Unlock it there.") }
+        return usable
+    }
+
+    // MARK: telling phones
+
+    /// Says on the phones that something waits. Another that waits by then is seen there as well, so
+    /// it is not said twice. With `lock` held.
+    private func tellPhones(_ w: Waiting, left: Double) {
+        w.told = true
+        guard Push.isOn(home), !waiting.contains(where: { $0 !== w && $0.told && !$0.settled }) else { return }
+        let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil }
+        let until = Date(timeIntervalSinceNow: left), id = w.info.id
+        for device in phones {
+            let to = pushTo[device.id]!
+            pushing.async {
+                guard let problem = self.tell(device, at: to, id: id, until: until) else { return }
+                self.lock.withLock { self.note("not told", Caller(pid: 0, command: "push"), "\(device.name): \(problem)") }
+            }
+        }
+    }
+
+    /// Sends one, and gives back what went wrong.
+    private func tell(_ device: Device, at to: Push.Phone, id: String, until: Date, test: Bool = false) -> String? {
+        do { try push(to, test ? .test : .waiting, id, until); return nil }
+        catch is Push.Gone {
+            lock.withLock { if pushTo[device.id] == to { try? keepPush(nil, for: device) } }
+            return "Apple does not know it any more. Open the app there again."
+        } catch { return error.localizedDescription }
+    }
+
+    /// With `lock` held. Those of phones no longer paired go as well.
+    private func keepPush(_ phone: Push.Phone?, for device: Device) throws {
+        var next = pushTo.filter { id, _ in ring.present.contains { $0.id == id } }
+        next[device.id] = phone
+        guard next != pushTo else { return }
+        try Push.save(next, Push.phonesFile(home))
+        pushTo = next
+    }
+
+    /// Sends a test to every phone that wants to be told. By its name, what went wrong, or nothing.
+    func testPush() throws -> [String: String] {
+        guard Push.isOn(home) else { throw WardError("Notifications are off on this Mac. Run: ward push on") }
+        let phones = lock.withLock { ring.present.compactMap { d in d.kind == .phone ? pushTo[d.id].map { (d, $0) } : nil } }
+        return Dictionary(phones.map { ($0.name, tell($0, at: $1, id: "test", until: Date(timeIntervalSinceNow: 60), test: true) ?? "") }) { $1 }
+    }
+
+    // MARK: phones
+
+    func answer(_ ask: Phone.Ask, pid: Int32) throws -> Phone.Answer {
+        var a = Phone.Answer()
+        if ask.kind == .watch {
+            let w = watch(since: ask.since, seconds: ask.seconds ?? 0, for: pid, isPhone: true)
+            let mine = lock.withLock { waiting.filter { !$0.settled && $0.here == nil }.map(\.info) }
+            a.state = .init(version: w.version, paired: phone(ask.key) != nil, pending: mine, unlocked: w.unlocked, spaces: w.spaces, push: Push.isOn(home))
+            return a
+        }
+        if ask.kind == .pair { try pair(name: ask.name ?? "", key: ask.key ?? Data(), pid: pid); return a }
+        guard let device = phone(ask.key) else { throw WardError("This phone is not paired with Ward.") }
+        let caller = Caller(pid: pid, command: "ward mobile", agent: device.name)
+        switch ask.kind {
+        case .offer: a.offer = try offer(to: device, request: ask.request, spaces: ask.spaces, seconds: ask.seconds)
+        case .release: try release(ask.offer ?? "", ask.sealed, from: device, caller)
+        case .deny:
+            try settle(ask.request ?? "", onPhone: true) { $0.failure = Refusal() }
+        case .lock: if let some = ask.spaces { some.forEach { lockNow($0, for: caller) } } else { lockNow(nil, for: caller) }
+        case .push:
+            var to: Push.Phone?
+            if let token = ask.token {
+                to = Push.Phone(token: token, app: ask.app ?? "", sandbox: ask.sandbox ?? false, tag: ask.tag)
+                guard to != nil else { throw WardError("That is not where Apple finds an app.") }
+            }
+            try lock.withLock { try keepPush(to, for: device) }
+        case .watch, .pair: break
+        }
+        return a
+    }
+
+    private func phone(_ key: Data?) -> Device? { lock.withLock { ring.devices.first { $0.kind == .phone && $0.publicKey == key && ring.sync?.gone.contains($0.id) != true } } }
+
+    /// Lets a phone unlock every space, once Touch ID here has said so. Both screens show a code, so
+    /// that another program's key does not get in under the phone's name.
+    private func pair(name wanted: String, key: Data, pid: Int32) throws {
+        guard (try? P256.KeyAgreement.PublicKey(x963Representation: key)) != nil else { throw WardError("That is not a phone's key.") }
+        writing.lock()
+        defer { writing.unlock() }
+        if phone(key) != nil { return }
+        var next = lock.withLock { ring }
+        guard next.devices.filter({ $0.kind == .phone }).count < 10 else { throw WardError("Ten phones are paired already. Remove one with: ward unpair NAME") }
+        let base = plain(wanted, max: 40).trimmingCharacters(in: .whitespaces), first = base.isEmpty ? "Phone" : base
+        var name = first, n = 2
+        while next.devices.contains(where: { $0.name == name }) { name = "\(first) \(n)"; n += 1 }
+        let device = Device(id: Crypto.newID(), name: name, kind: .phone, publicKey: key, handle: nil, added: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded()))
+        let code = Phone.code(for: key), caller = Caller(pid: pid, command: "ward mobile", agent: name)
+        // One this Mac cannot open yet is given to the phone by the Mac that can.
+        let mine = next.spaces.filter { s in next.own.map { s.wraps[$0.id] != nil } ?? false }
+        let keys = try authorize(mine, for: caller, purpose: "unlock Ward from now on, if its screen shows \(code)", once: true,
+                                 here: "let \(name) unlock Ward from now on. Its screen must show \(code)")
+        try checkDevices(next, keys)
+        next.devices.append(device)
+        for i in next.spaces.indices {
+            guard let key = keys[next.spaces[i].id] else { continue }
+            next.spaces[i].wraps[device.id] = try Crypto.wrap(key, space: next.spaces[i].id, for: device)
+            next.spaces[i].check = Crypto.check(key, space: next.spaces[i].id)
+        }
+        next.devicesTag = try Crypto.devicesTag(next.devices, global: keys[next.space(named: Space.global)!.id]!)
+        try commit(next)
+        lock.withLock { note("paired", caller, "\(name), \(code)") }
+    }
+
+    /// Stops a phone from unlocking. What it holds is of no use without the keyring's part.
+    func unpair(_ name: String, for caller: Caller) throws {
+        writing.lock()
+        defer { writing.unlock() }
+        var next = lock.withLock { ring }
+        guard let device = next.devices.first(where: { $0.kind == .phone && $0.name == name }) else { throw WardError("No phone named \(plain(name, max: 60)) is paired.") }
+        guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
+        let keys = try authorize([global], for: caller, purpose: "stop \(device.name) from unlocking Ward", once: true)
+        try checkDevices(next, keys)
+        next.devices.removeAll { $0.id == device.id }
+        next.sync?.gone.append(device.id)
+        for i in next.spaces.indices { next.spaces[i].wraps[device.id] = nil }
+        next.devicesTag = try Crypto.devicesTag(next.devices, global: keys[global.id]!)
+        lock.withLock { offers = offers.filter { $0.value.device.id != device.id }; try? keepPush(nil, for: device) }
+        try commit(next)
+        lock.withLock { note("unpaired", caller, device.name) }
+    }
+
+    /// The list is about to be vouched for again: it must be the one vouched for last.
+    private func checkDevices(_ ring: Keyring, _ keys: [String: SymmetricKey]) throws {
+        guard let global = ring.space(named: Space.global), let key = keys[global.id], try Crypto.ownDevicesAreGenuine(ring, global: key) else {
+            throw WardError("The list of devices was changed outside Ward, so it was left as it is.")
+        }
+    }
+
+    private func offer(to device: Device, request: String?, spaces names: [String]?, seconds: Double?) throws -> Phone.Offer {
+        let ttl = seconds ?? options.unlock
+        guard ttl >= 1, ttl <= Self.longest else { throw WardError("An unlock lasts from a second to \(Self.duration(Self.longest)).") }
+        let named = try names.map { try $0.flatMap(known) } ?? lock.withLock { ring.spaces.filter { $0.wraps[device.id] != nil } }
+        return try lock.withLock {
+            dropExpired()
+            let needs = try request.map { try waitingRequest($0, onPhone: true).needs } ?? named
+            guard !needs.isEmpty, offers.count < 32 else { throw WardError("There is nothing to unlock.") }
+            let id = Crypto.newID(), key = P256.KeyAgreement.PrivateKey()
+            let locked = try needs.map { s -> Phone.Offer.Locked in
+                guard let w = ring.space(id: s.id)?.wraps[device.id] else { throw WardError("\(device.name) cannot open \(s.name).") }
+                return .init(id: s.id, name: s.name, wrapped: .init(encapsulated: w.encapsulated, ciphertext: w.ciphertext))
+            }
+            offers[id] = Offered(key: key, device: device, spaces: needs, request: request, seconds: ttl, until: uptime() + 120)
+            return .init(id: id, device: device.id, key: key.publicKey.x963Representation, spaces: locked)
+        }
+    }
+
+    private func release(_ id: String, _ sealed: Phone.Sealed?, from device: Device, _ caller: Caller) throws {
+        try lock.withLock {
+            dropExpired()
+            guard let offer = offers.removeValue(forKey: id), offer.device.id == device.id, let sealed else { throw WardError("That took too long. Try again.") }
+            let got: [String: Data]
+            do {
+                var r = try HPKE.Recipient(privateKey: offer.key, ciphersuite: Crypto.suite, info: Phone.context(offer: id, device: device.id), encapsulatedKey: sealed.encapsulated)
+                got = try JSONDecoder.stable.decode([String: Data].self, from: r.open(sealed.ciphertext))
+            } catch { throw WardError("The phone's answer could not be opened.") }
+            var keys: [String: SymmetricKey] = [:]
+            for s in offer.spaces {
+                guard let data = got[s.id], let now = ring.space(id: s.id), Crypto.isKey(SymmetricKey(data: data), of: now) else {
+                    throw WardError("The phone's key does not open \(s.name). Pair it again.")
+                }
+                keys[s.id] = SymmetricKey(data: data)
+            }
+            if let request = offer.request { allow(try waitingRequest(request, onPhone: true), with: keys, from: device.name) }
+            else { unlock(offer.spaces, with: keys, seconds: offer.seconds, for: caller) }
+            changed()
+        }
+    }
+
+    // MARK: SSH keys
+
+    func sshKeys(for caller: Caller) -> [Item] {
+        let reach = reach(of: caller).map(\.id)
+        let all = lock.withLock { ring.items.filter { $0.kind == .ssh } }
+        return reach.flatMap { id in all.filter { $0.space == id } }
+    }
+
+    func sign(_ data: Data, with publicKey: Data, flags: UInt32, for caller: Caller) throws -> Data {
+        guard let item = sshKeys(for: caller).first(where: { $0.publicKey == publicKey }), let space = lock.withLock({ ring.space(id: item.space) }) else {
+            throw WardError("Ward has no such key for this space.")
+        }
+        let purpose = "sign in with \"\(item.name)\" (\(plain(caller.command, max: 80)))"
+        let keys = try authorize([space], for: caller, purpose: purpose, once: item.always, quietly: true)
+        let signature = try SSHKey(wire: Crypto.open(item, space: space, key: keys[space.id]!)).sign(data, flags: flags)
+        note("signed", caller, "\(space.name)/\(item.name)")
+        return signature
+    }
+
+    // MARK: variables
+
+    /// A set's variables for a command, the caller's space over the global one.
+    /// With `one`, only that variable, from the space whose value counts. Whether it is there is seen
+    /// before anyone is asked.
+    func variables(set name: String, in only: String?, for caller: Caller, purpose: String, once: Bool = false, one: String? = nil) throws -> [String: String] {
+        let mine = reach(of: caller)
+        let from = try only.map { try known($0) } ?? mine
+        func look() -> [(Space, Item)] { sets(name, with: one, in: from) }
+        var found = look()
+        guard !found.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
+        // Another space's variables are only given out one time, with the person told whose they are.
+        let foreign = from.contains { s in !mine.contains { $0.id == s.id } }
+        let needs = found.map(\.0)
+        let keys = try authorize(needs, for: caller, purpose: "\(purpose), with \(found.map { "\($0.0.name)/\($0.1.name)" }.joined(separator: " and "))",
+                                 once: once || foreign || found.contains { $0.1.always })
+        if tidy(keys) { found = look().filter { keys[$0.0.id] != nil } }
+        var out: [String: String] = [:]
+        for (s, item) in found { out.merge(try decode(Crypto.open(item, space: s, key: keys[s.id]!))) { $1 } }
+        if let one { out = out.filter { $0.key == one } }
+        guard one == nil || !out.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
+        note("read", caller, "\(found.map { "\($0.0.name)/\($0.1.name)" }.joined(separator: ", ")): \(plain(purpose))")
+        return out
+    }
+
+    /// What there is, by name: nobody is asked and nothing opened. Narrowed to a space, to a set (whose
+    /// variables these then are) and to one name, which must be there.
+    func list(_ name: String? = nil, set: String? = nil, space: String? = nil) throws -> [(item: Item, space: String)] {
+        let waiting = lock.withLock { ring.sync?.others ?? [] }
+        let found = items.compactMap { item, place -> (item: Item, space: String)? in
+            guard space == nil || place == space, set == nil || (item.kind == .env && item.name == set) else { return nil }
+            var item = item
+            // With what another Mac added and is not combined yet: it is there, though not to be read before.
+            for v in waiting where v.item.id == item.id { item.variables = Swift.Set(item.variables).union(v.item.variables).sorted() }
+            guard let name else { return (item, place) }
+            if item.kind == .ssh { return item.name == name ? (item, place) : nil }
+            guard item.variables.contains(name) else { return nil }
+            item.variables = [name]
+            return (item, place)
+        }
+        if let name, found.isEmpty {
+            let place = [space.map { "in \(plain($0, max: 60))" }, set.map { "in the set \(plain($0, max: 60))" }].compactMap { $0 }.joined(separator: ", ")
+            throw WardError("There is nothing named \(plain(name, max: 60))\(place.isEmpty ? "" : " \(place)").", .notFound)
+        }
+        return found
+    }
+
+    /// The sets of that name in `from`, the one that counts most last; with `one`, those that have it. A
+    /// change from another Mac not combined yet counts too: until it is, that one may be the last word.
+    private func sets(_ name: String, with one: String?, in from: [Space]) -> [(Space, Item)] {
+        lock.withLock {
+            from.reversed().flatMap { s in
+                ring.items.filter { i in
+                    i.kind == .env && i.name == name && i.space == s.id && (one.map { v in
+                        i.variables.contains(v) || ring.sync?.others.contains { $0.item.id == i.id && $0.item.variables.contains(v) } == true
+                    } ?? true)
+                }.map { (s, $0) }
+            }
+        }
+    }
+
+    private func missing(_ one: String?, set name: String, in only: String?, _ from: [Space], for caller: Caller) -> WardError {
+        // A space this Mac cannot open yet may have it: that is not the same as there being none.
+        let shut = lock.withLock { () -> String? in
+            let names = only.map { [$0] } ?? caller.candidates + [Space.global]
+            return ring.spaces.first { s in
+                names.contains(s.name) && !from.contains { $0.id == s.id }
+                    && ring.items.contains { $0.kind == .env && $0.space == s.id && $0.name == name && (one.map($0.variables.contains) ?? true) }
+            }?.name
+        }
+        if let shut { return WardError("\(plain(shut, max: 60)) was made on another Mac, which has not let this one open it yet. Unlock it there.") }
+        let places = Self.names(from).joined(separator: " or ")
+        guard let one else { return WardError("There are no variables named \(plain(name, max: 60)) in \(places).", .notFound) }
+        return WardError("There is no variable \(plain(one, max: 60)) in \(places)\(name == "default" ? "" : ", set \(plain(name, max: 60))").", .notFound)
+    }
+
+    private func decode(_ data: Data) throws -> [String: String] { try JSONDecoder.stable.decode([String: String].self, from: data) }
+
+    // MARK: changes
+
+    func addKey(name: String, wire: Data, space: String, always: Bool, for caller: Caller) throws -> Item {
+        let key = try SSHKey(wire: wire)
+        return try change(name: name, kind: .ssh, space: space, for: caller, purpose: "add the SSH key \"\(name)\" to \(space)") { old, _ in
+            guard old == nil else { throw WardError("\(space) has a key named \(name) already.") }
+            return (wire, Item(id: Crypto.newID(), space: "", kind: .ssh, name: name, always: always, publicKey: key.publicKey, variables: [], updated: Date()))
+        }
+    }
+
+    /// Adds variables to a set, made if need be. `always` nil keeps what it was.
+    func setVariables(_ values: [String: String], set name: String, space: String, always: Bool?, for caller: Caller) throws -> Item {
+        for v in values.keys where v.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) == nil {
+            throw WardError("\(plain(v, max: 60)) is not a variable's name.")
+        }
+        guard !values.isEmpty else { throw WardError("There are no variables to add.") }
+        return try change(name: name, kind: .env, space: space, for: caller, purpose: "change the variables \(space)/\(name)",
+                          setting: Array(values.keys)) { old, open in
+            var all = try old.map { try self.decode(open($0)) } ?? [:]
+            all.merge(values) { $1 }
+            var item = old ?? Item(id: Crypto.newID(), space: "", kind: .env, name: name, always: false, publicKey: nil, variables: [], updated: Date())
+            item.always = always ?? item.always
+            item.variables = all.keys.sorted()
+            item.updated = Date()
+            return (try JSONEncoder.stable.encode(all), item)
+        }
+    }
+
+    /// Whether a key or a set asks every time. Making it ask less always asks, and neither way
+    /// leaves a locked space open.
+    func setAlways(_ always: Bool, name: String, kind: Item.Kind, space: String, for caller: Caller) throws -> Item {
+        let what = "\(kind == .ssh ? "the SSH key" : "the variables") \(space)/\(name)"
+        let homes = try known(space)
+        let shut = lock.withLock { dropExpired(); return held(homes) == nil }
+        return try change(name: name, kind: kind, space: space, for: caller,
+                          purpose: always ? "have \(what) ask EVERY time" : "STOP \(what) asking every time", once: !always || shut) { old, open in
+            guard var item = old else { throw WardError("\(what) is gone.") }
+            let secret = try open(item)
+            item.always = always
+            item.updated = Date()
+            return (secret, item)
+        }
+    }
+
+    /// Gives an SSH key another name. Always asks: prompts name the key, so names that something else
+    /// could change would have the person allow the wrong one.
+    func renameKey(_ name: String, to new: String, space: String, for caller: Caller) throws -> Item {
+        try Self.checkName(new)
+        let homes = try known(space)
+        func has(_ n: String) -> Bool { lock.withLock { ring.items.contains { i in i.kind == .ssh && i.name == n && homes.contains { $0.id == i.space } } } }
+        guard has(name) else { throw WardError("There is no key named \(plain(name, max: 60)) in \(plain(space, max: 80)).", .notFound) }
+        guard name != new else { throw WardError("That is its name already.") }
+        guard !has(new) else { throw WardError("\(space) has a key named \(new) already.") }
+        return try change(name: name, kind: .ssh, space: space, for: caller, purpose: "RENAME the SSH key \(space)/\(name) to \(new)", once: true) { old, open in
+            guard var item = old else { throw WardError("That key is gone.") }
+            let secret = try open(item)
+            item.name = new
+            item.updated = Date()
+            return (secret, item)
+        }
+    }
+
+    /// Takes one variable out of a set, and the set with its last one.
+    func removeVariable(_ variable: String, set name: String, space: String, for caller: Caller) throws {
+        let item = items.first { $0.space == space && $0.item.kind == .env && $0.item.name == name }?.item
+        guard let item, item.variables.contains(variable) else { throw WardError("There is no \(plain(variable, max: 60)) in \(plain(space, max: 80))/\(plain(name, max: 60)).") }
+        if item.variables == [variable] { return try remove(name, kind: .env, space: space, for: caller) }
+        _ = try change(name: name, kind: .env, space: space, for: caller, purpose: "REMOVE \(variable) from \(space)/\(name) for good", once: true) { old, open in
+            guard var item = old else { throw WardError("That set is gone.") }
+            var all = try self.decode(open(item))
+            all[variable] = nil
+            item.variables = all.keys.sorted()
+            item.updated = Date()
+            return (try JSONEncoder.stable.encode(all), item)
+        }
+    }
+
+    private static func checkName(_ name: String) throws {
+        guard name.range(of: "^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$", options: .regularExpression) != nil else {
+            throw WardError("A name is letters, digits, dots, dashes and underscores, up to 64.")
+        }
+    }
+
+    private func change(name: String, kind: Item.Kind, space spaceName: String, for caller: Caller, purpose: String, once: Bool = false,
+                        setting: [String] = [], _ body: (Item?, (Item) throws -> Data) throws -> (Data, Item)) throws -> Item {
+        try Self.checkName(name)
+        guard !spaceName.isEmpty, spaceName.count <= 80, plain(spaceName, max: 80) == spaceName else { throw WardError("That space's name cannot be used.") }
+        writing.lock()
+        defer { writing.unlock() }
+        var next = lock.withLock { ring }
+        let space: Space, key: SymmetricKey
+        if !next.spaces(named: spaceName).isEmpty {
+            let homes = try known(spaceName)
+            let once = once || next.items.contains { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name && i.always }
+            let keys = try authorize(homes, for: caller, purpose: purpose, once: once)
+            Sync.resolve(&next, keys: held(and: keys))
+            (space, key) = (homes[0], keys[homes[0].id]!)
+        } else {
+            guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
+            let keys = try authorize([global], for: caller, purpose: purpose)
+            Sync.resolve(&next, keys: held(and: keys))
+            guard try Crypto.ownDevicesAreGenuine(next, global: keys[global.id]!) else {
+                throw WardError("The list of devices was changed outside Ward, so no new space was made.")
+            }
+            (space, key) = try Self.newSpace(spaceName, for: next.devices)
+            next.spaces.append(space)
+        }
+        let old = next.items.first { $0.space == space.id && $0.kind == kind && $0.name == name }
+        let was = kind == .env ? try old.map { try decode(Crypto.open($0, space: space, key: key)) } ?? [:] : [:]
+        var (secret, item) = try body(old) { try Crypto.open($0, space: space, key: key) }
+        let now = kind == .env ? try decode(secret) : [:]
+        item.space = space.id
+        // Another Mac's change may have brought one of the new name while this one asked.
+        guard item.name == name || !next.items.contains(where: { $0.id != item.id && $0.space == space.id && $0.kind == kind && $0.name == item.name }) else {
+            throw WardError("\(space.name) has one named \(item.name) already.")
+        }
+        item = try Crypto.seal(secret, into: item, space: space, key: key)
+        next.items.removeAll { $0.id == item.id }
+        next.items.append(item)
+        // What changed, for another Mac that changes something else in it meanwhile.
+        next.changed(item.id, Set(was.keys).union(now.keys).filter { was[$0] != now[$0] || setting.contains($0) }.map { "var:\($0)" }
+            + (old?.always != item.always ? ["always"] : []) + (old?.name != item.name ? ["name"] : []))
+        try commit(next)
+        lock.withLock {
+            if item.name != name { note("renamed", caller, "\(space.name)/\(name) to \(item.name)") }
+            else { note(old == nil ? "added" : "changed", caller, "\(space.name)/\(item.name)") }
+        }
+        return item
+    }
+
+    /// Always asks: what is removed is gone from the copies as well.
+    func remove(_ name: String, kind: Item.Kind, space spaceName: String, for caller: Caller) throws {
+        writing.lock()
+        defer { writing.unlock() }
+        let homes = try known(spaceName)
+        var next = lock.withLock { ring }
+        func gone() -> [Item] { next.items.filter { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name } }
+        guard !gone().isEmpty else { throw WardError("There is no \(plain(name, max: 60)) in \(spaceName).") }
+        let keys = try authorize(homes, for: caller, purpose: "REMOVE \(spaceName)/\(name) for good", once: true)
+        Sync.resolve(&next, keys: held(and: keys))
+        for item in gone() { next.removeItem(item.id) }
+        try commit(next)
+        lock.withLock { note("removed", caller, "\(spaceName)/\(name)") }
+    }
+
+    private func commit(_ next: Keyring, tell: Bool = true) throws {
+        guard !lock.withLock({ isErased }) else { throw Self.erased }
+        try home.save(next)
+        let old = lock.withLock { let old = ring; ring = next; changed(); return old }
+        for c in next.clashes where !old.clashes.contains(c) { note("clash", Caller(pid: 0, command: "sync"), c) }
+        copy(next)
+        if tell { exchange() }
+    }
+
+    // MARK: other Macs
+
+    public var syncs: Bool { lock.withLock { ring.sync != nil } }
+    /// What stopped a file being used, for the person. Empty when all is well. Answers at once,
+    /// though iCloud may not.
+    public var syncProblems: [String] { lock.withLock { _syncProblems } }
+    /// The same, once what was asked for so far is done.
+    func whenSynced() -> [String] { syncing.sync {}; return syncProblems }
+    /// Variables two Macs set at once.
+    public var clashes: [String] { lock.withLock { ring.clashes } }
+
+    static let noCloud = WardError("This build of Ward cannot use iCloud. Build the app: scripts/build-app.sh")
+
+    /// Lets this Mac's keyring be synced. Other Macs then join it.
+    func startSync(for caller: Caller) throws {
+        guard let cloud else { throw Self.noCloud }
+        try cloud.prepare()
+        if syncs { try syncNow(); return } // It was deleted from iCloud, and is wanted back.
+        writing.lock()
+        defer { writing.unlock() }
+        var next = lock.withLock { ring }
+        guard next.sync == nil else { return }
+        guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
+        // Two that each began by themselves could not tell an old copy from a change.
+        guard try cloud.fetch().isEmpty else { throw WardError("Another Mac syncs already. Join it from a Mac without a keyring, with: ward sync join") }
+        let keys = try authorize([global], for: caller, purpose: "sync your keyring with your other Macs", once: true)
+        try Sync.start(&next, global: keys[global.id]!)
+        try commit(next)
+    }
+
+    static let erased = WardError("This Mac was removed from syncing, and its keys were erased.")
+    /// With `lock` held.
+    private func eraseNow() {
+        guard !isErased else { return }
+        do { try home.erase() } catch { note("failed", Caller(pid: 0, command: "sync"), "erase: \(error.localizedDescription)"); return }
+        (isErased, open, offers, ring, pushTo) = (true, [:], [:], Keyring(), [:])
+        note("erased", Caller(pid: 0, command: "sync"), "this Mac was removed from syncing")
+        changed()
+        onErase()
+    }
+
+    struct Removed { let device: Device, own: Bool, items: [(item: Item, space: String)] }
+
+    /// Takes a Mac out: this one, or another by name. It keeps its keys by itself, or erases them,
+    /// and everything here gets new ones. Returns what it could open.
+    func removeMac(_ name: String?, keep: Bool, for caller: Caller) throws -> Removed {
+        guard let cloud else { throw Self.noCloud }
+        try syncNow()
+        writing.lock()
+        defer { writing.unlock() }
+        var next = lock.withLock { ring }
+        guard let state = next.sync, state.leaving == nil, let own = next.own else { throw WardError("This Mac no longer syncs.") }
+        // One that is out already has no keys to count on, though it may still be in the list.
+        let macs = next.present.filter { $0.kind == .touchID || $0.kind == .software }
+        let found = name.map { n in macs.filter { [n.lowercased(), "touch id on \(n.lowercased())"].contains($0.name.lowercased()) } } ?? [own]
+        guard let device = found.first else { throw WardError("No Mac named \(plain(name!, max: 60)) syncs. ward status lists the devices.") }
+        guard found.count == 1 else { throw WardError("\(found.count) Macs are named \(plain(name!, max: 60)). Rename one in System Settings and join it again.") }
+        let isOwn = device.id == own.id, all = items
+        guard macs.count > 1 else {
+            guard keep else { throw WardError("This is the only Mac that syncs, so erasing it would leave no keys anywhere. To stop syncing and keep them: ward sync remove --keep") }
+            guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
+            let keys = try authorize([global], for: caller, purpose: "STOP syncing, and delete what is in iCloud", once: true)
+            try cloud.remove(Array(cloud.fetch().keys))
+            try Sync.leave(&next, keys: keys)
+            try commit(next, tell: false)
+            lock.withLock { _syncProblems = [] }
+            return Removed(device: device, own: true, items: [])
+        }
+        if let shut = next.spaces.first(where: { $0.wraps[own.id] == nil }) { throw WardError("This Mac cannot open \(shut.name) yet, so it cannot give it a new key. Unlock it on the Mac that made it.") }
+        let who = isOwn ? "THIS Mac" : device.name
+        let keys = try authorize(next.spaces, for: caller, purpose: "REMOVE \(who) from syncing\(keep ? "" : " and ERASE its keys")", once: true)
+        Sync.resolve(&next, keys: held(and: keys))
+        try checkDevices(next, keys)
+        let mine = next
+        try Sync.remove(device, keep: keep, from: &next, keys: keys)
+        guard isOwn else {
+            try commit(next)
+            lock.withLock { note("removed", caller, "\(device.name), \(keep ? "which keeps its keys" : "whose keys are to be erased")") }
+            return Removed(device: device, own: false, items: all)
+        }
+        // The others must have it before anything here goes.
+        guard let out = try Sync.publish(&next, over: [:], leaving: own) else { throw WardError("There was nothing to publish.") }
+        try cloud.put(out.name, out.data)
+        if keep {
+            next = mine
+            try Sync.leave(&next, keys: keys)
+            try commit(next, tell: false)
+            lock.withLock { note("removed", caller, "this Mac, which keeps its keys"); _syncProblems = [] }
+        } else {
+            lock.withLock { eraseNow() }
+            guard lock.withLock({ isErased }) else { throw WardError("This Mac no longer syncs, but its keys could not all be deleted. They are in \(home.url.path).") }
+        }
+        return Removed(device: device, own: true, items: all)
+    }
+
+    /// Takes in what other Macs published and publishes what is new here, in the background.
+    func exchange() {
+        guard let cloud, !lock.withLock({ defer { self.queued = true }; return self.queued }) else { return }
+        syncing.async { [weak self] in
+            guard let self else { return }
+            self.lock.withLock { self.queued = false } // What changes from here on needs another.
+            self.exchangeNow(cloud)
+        }
+    }
+
+    /// The same, and waits for it.
+    func syncNow() throws {
+        guard cloud != nil else { throw Self.noCloud }
+        guard syncs else { throw WardError("This Mac does not sync yet. On your first Mac: ward sync start. On another: ward sync join") }
+        exchange()
+        _ = whenSynced()
+    }
+
+
+    private func exchangeNow(_ cloud: Cloud) {
+        guard lock.withLock({ ring.sync != nil }) else { return }
+        do {
+            let files = try cloud.fetch()
+            var out: (name: String, data: Data)?, taken = Sync.Taken()
+            try writing.withLock {
+                let before = lock.withLock { ring }, keys = held(and: [:])
+                var next = before
+                // Noted while locked, and now seen to be false: this Mac goes on as before.
+                if let removal = next.sync?.leaving, removal.isGenuine(keys, in: next) == false { next.sync!.leaving = nil }
+                taken = Sync.take(files, into: &next, keys: keys)
+                if let removal = next.sync?.leaving, removal.isGenuine(keys, in: next) == true {
+                    guard removal.keep else { return lock.withLock { eraseNow() } }
+                    // Its list of devices is vouched for with the global key.
+                    if let global = next.space(named: Space.global), keys[global.id] != nil { try Sync.leave(&next, keys: keys) }
+                    if next != before { try commit(next, tell: false) }
+                    return
+                }
+                Sync.resolve(&next, keys: keys)
+                do { out = try Sync.publish(&next, over: files) } catch { taken.problems.append(error.localizedDescription) }
+                // Saved first: a snapshot's number is never used for two.
+                if next != before { try commit(next, tell: false) }
+            }
+            let sync = Caller(pid: 0, command: "sync")
+            lock.withLock {
+                for name in taken.joined { note("joined", sync, plain(name, max: 80)) }
+                for p in taken.problems where !_syncProblems.contains(p) { note("not synced", sync, p) }
+                _syncProblems = taken.problems
+            }
+            if let out { try cloud.put(out.name, out.data) }
+            // What a Mac that was taken out had published. This one has what was in it.
+            let old = lock.withLock { ring.sync?.gone ?? [] }.map(Sync.file).filter { files[$0] != nil }
+            if !old.isEmpty { try cloud.remove(old) }
+        } catch { lock.withLock { _syncProblems = [error.localizedDescription] } }
+    }
+
+    /// `keys`, and those of the spaces that are open.
+    private func held(and keys: [String: SymmetricKey]) -> [String: SymmetricKey] {
+        lock.withLock { dropExpired(); return open.mapValues(\.key).merging(keys) { $1 } }
+    }
+
+    /// Combines what two Macs did, now that its space can be opened. Says whether that changed anything.
+    private func tidy(_ keys: [String: SymmetricKey]) -> Bool {
+        guard writing.try() else { return false } // The change being made does it.
+        defer { writing.unlock() }
+        let before = lock.withLock { ring }
+        var next = before
+        Sync.resolve(&next, keys: held(and: keys))
+        guard next != before else { return false }
+        return (try? commit(next)) != nil
+    }
+
+    private func copy(_ ring: Keyring) {
+        var problem: String?
+        do { try Copies.add(ring, home) } catch { problem = error.localizedDescription }
+        lock.withLock { copyProblem = problem }
+    }
+
+    // MARK: the log
+
+    public struct Entry: Codable { public var at: Date; public var event: String; public var who: String; public var pid: Int32; public var detail: String }
+
+    private let logging = DispatchQueue(label: "ward.log")
+    /// Names and commands, never a secret.
+    private func note(_ event: String, _ caller: Caller, _ detail: String) {
+        let entry = Entry(at: Date(), event: event, who: caller.who, pid: caller.pid, detail: detail)
+        logging.async { [home] in
+            guard let line = try? JSONEncoder.stable.encode(entry) else { return }
+            let fd = Darwin.open(home.log.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+            guard fd >= 0 else { return }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try? file.write(contentsOf: line + Data("\n".utf8))
+        }
+    }
+
+    public func log(last n: Int) -> [Entry] {
+        logging.sync {
+            let lines = ((try? Data(contentsOf: home.log)) ?? Data()).split(separator: 10).suffix(max(0, n))
+            return lines.compactMap { try? JSONDecoder.stable.decode(Entry.self, from: Data($0)) }
+        }
+    }
+}
