@@ -29,7 +29,7 @@ public struct Home {
         let ring: Keyring
         do { ring = try JSONDecoder.stable.decode(Keyring.self, from: data) }
         catch { throw WardError(file == keyring ? "\(file.path) is damaged. Run: ward recover --from-copy" : "\(file.path) is not a Ward backup, or is damaged.") }
-        guard (1...3).contains(ring.version) else { throw WardError("This keyring was made by a newer Ward.") }
+        guard (1...Keyring.newest).contains(ring.version) else { throw WardError("This keyring was made by a newer Ward.") }
         return ring
     }
 

@@ -350,7 +350,16 @@ public final class Broker {
     /// One of each name.
     public var spaces: [Space] { lock.withLock { ring.spaces.reduce(into: []) { all, s in if !all.contains(where: { $0.name == s.name }) { all.append(s) } } } }
     private static func names(_ spaces: [Space]) -> [String] { spaces.map(\.name).reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
-    public var items: [(item: Item, space: String)] { lock.withLock { ring.items.map { i in (i, ring.space(id: i.space)?.name ?? "?") } } }
+    /// A set's variables are all that are in it, also those whose value another set has.
+    public var items: [(item: Item, space: String)] {
+        lock.withLock {
+            ring.items.map { i in
+                var item = i
+                if i.kind == .env { item.variables = ring.variables(in: i.name, space: i.space) }
+                return (item, ring.space(id: i.space)?.name ?? "?")
+            }
+        }
+    }
     /// Without those taken out, which stay in the list itself until it can be vouched for again.
     var devices: [Device] { lock.withLock { ring.present } }
     /// How keeping copies of the keyring goes.
@@ -601,31 +610,37 @@ public final class Broker {
         guard !found.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
         // Another space's variables are only given out one time, with the person told whose they are.
         let foreign = from.contains { s in !mine.contains { $0.id == s.id } }
-        let needs = found.map(\.0)
-        let keys = try authorize(needs, for: caller, purpose: "\(purpose), with \(found.map { "\($0.0.name)/\($0.1.name)" }.joined(separator: " and "))",
-                                 once: once || foreign || found.contains { $0.1.always })
+        let needs = found.map(\.0).reduce(into: [Space]()) { if !$0.contains($1) { $0.append($1) } }
+        let places = needs.map { "\($0.name)/\(name)" }
+        let asks = lock.withLock {
+            needs.contains { s in
+                ring.items.contains { $0.kind == .env && $0.space == s.id && $0.name == name && $0.always }
+                    || (one.map { [$0] } ?? ring.variables(in: name, space: s.id)).contains { ring.asks($0, in: name, space: s.id) }
+            }
+        }
+        let keys = try authorize(needs, for: caller, purpose: "\(purpose), with \(places.joined(separator: " and "))", once: once || foreign || asks)
         if tidy(keys) { found = look().filter { keys[$0.0.id] != nil } }
         var out: [String: String] = [:]
-        for (s, item) in found { out.merge(try decode(Crypto.open(item, space: s, key: keys[s.id]!))) { $1 } }
+        for (s, item) in found { out.merge(try decode(Crypto.open(item, space: s, key: keys[s.id]!)).filter { item.sets(of: $0.key).contains(name) }) { $1 } }
         if let one { out = out.filter { $0.key == one } }
         guard one == nil || !out.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
-        note("read", caller, "\(found.map { "\($0.0.name)/\($0.1.name)" }.joined(separator: ", ")): \(plain(purpose))")
+        note("read", caller, "\(places.joined(separator: ", ")): \(plain(purpose))")
         return out
     }
 
     /// What there is, by name: nobody is asked and nothing opened. Narrowed to a space, to a set (whose
     /// variables these then are) and to one name, which must be there.
     func list(_ name: String? = nil, set: String? = nil, space: String? = nil) throws -> [(item: Item, space: String)] {
-        let waiting = lock.withLock { ring.sync?.others ?? [] }
+        let now = lock.withLock { ring }
         let found = items.compactMap { item, place -> (item: Item, space: String)? in
             guard space == nil || place == space, set == nil || (item.kind == .env && item.name == set) else { return nil }
             var item = item
-            // With what another Mac added and is not combined yet: it is there, though not to be read before.
-            for v in waiting where v.item.id == item.id { item.variables = Swift.Set(item.variables).union(v.item.variables).sorted() }
-            guard let name else { return (item, place) }
-            if item.kind == .ssh { return item.name == name ? (item, place) : nil }
-            guard item.variables.contains(name) else { return nil }
-            item.variables = [name]
+            if item.kind == .ssh { return name == nil || item.name == name ? (item, place) : nil }
+            if let name {
+                guard item.variables.contains(name) else { return nil }
+                item.variables = [name]
+            }
+            item.always = item.always || item.variables.contains { now.asks($0, in: item.name, space: item.space) }
             return (item, place)
         }
         if let name, found.isEmpty {
@@ -635,16 +650,26 @@ public final class Broker {
         return found
     }
 
-    /// The sets of that name in `from`, the one that counts most last; with `one`, those that have it. A
-    /// change from another Mac not combined yet counts too: until it is, that one may be the last word.
+    /// The sets that the value `set` has for a variable is in.
+    func sets(with variable: String, as set: String, space: String) -> [String] {
+        lock.withLock { () -> [String] in
+            let desk = Desk(next: ring)
+            return ring.spaces(named: space).lazy.compactMap { desk.holder(of: variable, in: set, $0) }.first?.sets(of: variable).sorted() ?? []
+        }
+    }
+
+    /// What has the values of the set of that name in `from`, the one that counts most last; with `one`,
+    /// what has that. A change from another Mac not combined yet counts too: until it is, that one may be
+    /// the last word.
     private func sets(_ name: String, with one: String?, in from: [Space]) -> [(Space, Item)] {
         lock.withLock {
             from.reversed().flatMap { s in
                 ring.items.filter { i in
-                    i.kind == .env && i.name == name && i.space == s.id && (one.map { v in
-                        i.variables.contains(v) || ring.sync?.others.contains { $0.item.id == i.id && $0.item.variables.contains(v) } == true
-                    } ?? true)
-                }.map { (s, $0) }
+                    guard i.kind == .env, i.space == s.id else { return false }
+                    let all = [i] + (ring.sync?.others.map(\.item).filter { $0.id == i.id } ?? [])
+                    if i.name == name, one == nil { return true }
+                    return all.contains { v in v.variables.contains { (one == nil || $0 == one) && v.sets(of: $0).contains(name) } }
+                }.sorted { ($0.name == name ? 1 : 0, $0.id) < ($1.name == name ? 1 : 0, $1.id) }.map { (s, $0) }
             }
         }
     }
@@ -661,7 +686,9 @@ public final class Broker {
         if let shut { return WardError("\(plain(shut, max: 60)) was made on another Mac, which has not let this one open it yet. Unlock it there.") }
         let places = Self.names(from).joined(separator: " or ")
         guard let one else { return WardError("There are no variables named \(plain(name, max: 60)) in \(places).", .notFound) }
-        return WardError("There is no variable \(plain(one, max: 60)) in \(places)\(name == "default" ? "" : ", set \(plain(name, max: 60))").", .notFound)
+        let sets = items.filter { i in from.contains { $0.id == i.item.space } && i.item.kind == .env && i.item.variables.contains(one) }.map(\.item.name).sorted()
+        let hint = sets.first.map { $0 == "default" ? " It is in no set." : " It is in the set \($0): add --set \($0)" } ?? ""
+        return WardError("There is no variable \(plain(one, max: 60)) in \(places)\(name == "default" ? "" : ", set \(plain(name, max: 60))").\(hint)", .notFound)
     }
 
     private func decode(_ data: Data) throws -> [String: String] { try JSONDecoder.stable.decode([String: String].self, from: data) }
@@ -682,16 +709,32 @@ public final class Broker {
             throw WardError("\(plain(v, max: 60)) is not a variable's name.")
         }
         guard !values.isEmpty else { throw WardError("There are no variables to add.") }
-        return try change(name: name, kind: .env, space: space, for: caller, purpose: "change the variables \(space)/\(name)",
-                          setting: Array(values.keys)) { old, open in
-            var all = try old.map { try self.decode(open($0)) } ?? [:]
-            all.merge(values) { $1 }
-            var item = old ?? Item(id: Crypto.newID(), space: "", kind: .env, name: name, always: false, publicKey: nil, variables: [], updated: Date())
-            item.always = always ?? item.always
-            item.variables = all.keys.sorted()
-            item.updated = Date()
-            return (try JSONEncoder.stable.encode(all), item)
+        try Self.checkName(name)
+        writing.lock()
+        defer { writing.unlock() }
+        var desk = Desk(next: lock.withLock { ring })
+        let homes = desk.next.spaces(named: space)
+        /// The other sets that what is set here is in: their value is the same one.
+        func others() -> [String] { Set(homes.flatMap { s in values.keys.flatMap { v in desk.holder(of: v, in: name, s)?.sets(of: v) ?? [] } }).subtracting([name]).sorted() }
+        let shared = others()
+        let once = homes.contains { s in desk.set(name, s)?.always == true || values.keys.contains { desk.next.asks($0, in: name, space: s.id) } }
+        let purpose = "change the variables \(space)/\(name)\(shared.isEmpty ? "" : ", also in \(shared.joined(separator: " and "))")"
+        let (home, keys) = try enter(space, &desk.next, for: caller, purpose: purpose, once: once)
+        desk.keys = keys
+        guard others().allSatisfy(shared.contains) else { throw Self.meanwhile }
+        let isNew = desk.set(name, home) == nil
+        var item = desk.set(name, home) ?? Self.newSet(name, in: home)
+        item.always = always ?? item.always
+        var mine = values
+        for (v, value) in values {
+            guard let there = desk.holder(of: v, in: name, home), there.name != name else { continue }
+            mine[v] = nil
+            try desk.put(there, desk.values(there).merging([v: value]) { $1 }, in: home, setting: [v])
         }
+        try desk.put(item, desk.values(item).merging(mine) { $1 }, in: home, setting: Array(mine.keys))
+        try commit(desk.next)
+        lock.withLock { note(isNew ? "added" : "changed", caller, "\(space)/\(name)") }
+        return desk.set(name, home)!
     }
 
     /// Whether a key or a set asks every time. Making it ask less always asks, and neither way
@@ -730,17 +773,229 @@ public final class Broker {
 
     /// Takes one variable out of a set, and the set with its last one.
     func removeVariable(_ variable: String, set name: String, space: String, for caller: Caller) throws {
-        let item = items.first { $0.space == space && $0.item.kind == .env && $0.item.name == name }?.item
-        guard let item, item.variables.contains(variable) else { throw WardError("There is no \(plain(variable, max: 60)) in \(plain(space, max: 80))/\(plain(name, max: 60)).") }
-        if item.variables == [variable] { return try remove(name, kind: .env, space: space, for: caller) }
-        _ = try change(name: name, kind: .env, space: space, for: caller, purpose: "REMOVE \(variable) from \(space)/\(name) for good", once: true) { old, open in
-            guard var item = old else { throw WardError("That set is gone.") }
-            var all = try self.decode(open(item))
-            all[variable] = nil
-            item.variables = all.keys.sorted()
-            item.updated = Date()
-            return (try JSONEncoder.stable.encode(all), item)
+        writing.lock()
+        defer { writing.unlock() }
+        let homes = try known(space)
+        var desk = Desk(next: lock.withLock { ring })
+        func sets() -> [String]? { homes.lazy.compactMap { desk.holder(of: variable, in: name, $0) }.first?.sets(of: variable).sorted() }
+        guard let was = sets() else { throw WardError("There is no \(plain(variable, max: 60)) in \(plain(space, max: 80))/\(plain(name, max: 60)).") }
+        let (home, keys) = try enter(space, &desk.next, for: caller, purpose: "REMOVE \(variable) from \(was.map { "\(space)/\($0)" }.joined(separator: " and ")) for good", once: true)
+        desk.keys = keys
+        guard sets() == was, let item = desk.holder(of: variable, in: name, home) else { throw Self.meanwhile }
+        try desk.put(item, desk.values(item).filter { $0.key != variable }, in: home)
+        desk.clear(home)
+        try commit(desk.next)
+        lock.withLock { note("removed", caller, "\(variable) from \(was.map { "\(space)/\($0)" }.joined(separator: ", "))") }
+    }
+
+    private static let meanwhile = WardError("Another Mac changed that meanwhile. Try again.")
+    private static func newSet(_ name: String, in space: Space, always: Bool = false) -> Item {
+        Item(id: Crypto.newID(), space: space.id, kind: .env, name: name, always: always, publicKey: nil, variables: [], updated: Date())
+    }
+
+    /// A keyring being changed, with the keys of the spaces it is changed in.
+    private struct Desk {
+        var next: Keyring
+        var keys: [String: SymmetricKey] = [:]
+
+        func set(_ name: String, _ space: Space) -> Item? { next.items.first { $0.kind == .env && $0.space == space.id && $0.name == name } }
+        func key(_ name: String, _ space: Space) -> Item? { next.items.first { $0.kind == .ssh && $0.space == space.id && $0.name == name } }
+        /// What has the value a set has for a variable: the set itself before one that shares it.
+        func holder(of variable: String, in set: String, _ space: Space) -> Item? {
+            next.items.filter { $0.kind == .env && $0.space == space.id && $0.variables.contains(variable) && $0.sets(of: variable).contains(set) }
+                .min { ($0.name == set ? 0 : 1, $0.id) < ($1.name == set ? 0 : 1, $1.id) }
         }
+        func secret(_ item: Item) throws -> Data {
+            guard let space = next.space(id: item.space), let key = keys[space.id] else { throw WardError("\(item.name) is locked.") }
+            return try Crypto.open(item, space: space, key: key)
+        }
+        /// A set's as they are stored, whatever else was changed in `item` since. None for one not put down yet.
+        func values(_ item: Item) throws -> [String: String] {
+            guard let stored = next.items.first(where: { $0.id == item.id }) else { return [:] }
+            return try JSONDecoder.stable.decode([String: String].self, from: secret(stored))
+        }
+
+        /// Puts a set down with these values, noting for other Macs what is new in it.
+        mutating func put(_ item: Item, _ values: [String: String], in space: Space, setting: [String] = []) throws {
+            let old = next.items.first { $0.id == item.id }, was = try old.map(self.values) ?? [:]
+            var item = item
+            item.variables = values.keys.sorted()
+            item.also = item.also?.filter { values[$0.key] != nil && !$0.value.isEmpty }
+            if item.also?.isEmpty == true { item.also = nil }
+            if item.also != nil { next.version = Keyring.newest }
+            item.updated = Date()
+            let vars = Set(was.keys).union(values.keys).filter { was[$0] != values[$0] || setting.contains($0) }.map { "var:\($0)" }
+            let ins = Set((old?.also ?? [:]).keys).union((item.also ?? [:]).keys).filter { old?.also?[$0] != item.also?[$0] }.map { "in:\($0)" }
+            try place(item, JSONEncoder.stable.encode(values), in: space, vars + ins + (old?.always != item.always ? ["always"] : []) + (old == nil ? ["name"] : []))
+        }
+        mutating func place(_ item: Item, _ secret: Data, in space: Space, _ fields: [String]) throws {
+            let sealed = try Crypto.seal(secret, into: item, space: space, key: keys[space.id]!)
+            next.items.removeAll { $0.id == item.id }
+            next.items.append(sealed)
+            next.changed(item.id, fields)
+        }
+        /// Drops the sets of a space that nothing is in any more.
+        mutating func clear(_ space: Space) {
+            for i in next.items where i.kind == .env && i.space == space.id && next.variables(in: i.name, space: space.id).isEmpty { next.removeItem(i.id) }
+        }
+    }
+
+    // MARK: moving
+
+    enum Shift {
+        /// In another set as well; what was in none leaves the default one.
+        case into(String)
+        /// Out of a set, and back to the default one from its last.
+        case outOf(String)
+        /// To another space, with the sets it is in.
+        case space(String)
+    }
+
+    /// Changes where keys and variables are, all or none. There is only ever one of each: what is in
+    /// several sets has one value. Always asks, as it changes who can have them. `names` empty means all
+    /// of `set`, which otherwise tells which of several is meant. They come from the first of `places`
+    /// that has them. `always` is for the sets they go to; nil keeps what those had, and is refused where
+    /// something would stop asking by being put there.
+    func shift(_ names: [String], in set: String?, of places: [String], _ how: Shift, always: Bool?, for caller: Caller) throws -> (sets: [Item], space: String) {
+        var set = set
+        if case .outOf(let s) = how { set = s }
+        if case .into(let s) = how {
+            try Self.checkName(s)
+            guard s != "default" else { throw WardError("Default is for what is in no set. To take one out of a set: ward update NAME --rm-set SET") }
+        }
+        if case .outOf("default") = how { throw WardError("Default is for what is in no set. To put one in a set: ward update NAME --set SET") }
+        writing.lock()
+        defer { writing.unlock() }
+        var desk = Desk(next: lock.withLock { ring })
+        func called(_ n: String) -> String { plain(n, max: 60) }
+
+        /// A variable, the sets it is in, that with its value first, and those it is to be in.
+        struct Step: Equatable { var variable: String, was: [String], will: [String] }
+        struct Plan: Equatable { var keys: [String] = [], steps: [Step] = [], flags: [String: Bool] = [:], stops = false, starts = false, whole = false }
+
+        func holders(_ v: String, _ s: Space) -> [Item] {
+            desk.next.items.filter { $0.kind == .env && $0.space == s.id && $0.variables.contains(v) && (set == nil || $0.sets(of: v).contains(set!)) }
+        }
+        var moves = false, target: String?
+        if case .space(let s) = how { (moves, target) = (true, s) }
+        func isKey(_ n: String, _ s: Space) -> Bool { moves && set == nil && desk.key(n, s) != nil }
+        let names = names.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let within = places.map { plain($0, max: 80) }.joined(separator: " or ")
+        guard !names.isEmpty || set != nil else { throw WardError("Say what to move.") }
+        let homes = places.compactMap { try? known($0).first }
+        guard let old = homes.first(where: { s in names.isEmpty ? desk.set(set!, s) != nil : names.allSatisfy { isKey($0, s) || !holders($0, s).isEmpty } }) else {
+            guard !names.isEmpty else { throw WardError("There is no set named \(called(set!)) in \(within).", .notFound) }
+            guard let gone = names.first(where: { n in !homes.contains { isKey(n, $0) || !holders(n, $0).isEmpty } }) else { throw WardError("Those are not all in one space. Do them one at a time.") }
+            if !moves, homes.contains(where: { desk.key(gone, $0) != nil }) { throw WardError("\(called(gone)) is an SSH key, and only variables go in sets.") }
+            throw WardError("There is no \(moves ? "key or variable" : "variable") \(called(gone)) in \(within)\(set.map { ", set \(called($0))" } ?? "").", .notFound)
+        }
+        let to = target ?? old.name
+        guard !moves || to != old.name else { throw WardError("\(names.isEmpty ? "That is" : names.map(called).joined(separator: " and ") + (names.count == 1 ? " is" : " are")) in \(called(to)) already.") }
+
+        func plan() throws -> Plan {
+            var p = Plan()
+            let there = desk.next.spaces(named: to).first
+            for n in names.isEmpty ? desk.next.variables(in: set!, space: old.id) : names {
+                var found = holders(n, old)
+                if isKey(n, old) {
+                    guard found.isEmpty else { throw WardError("\(called(n)) is both a key and a variable. For the variable, name its set with --set.") }
+                    guard there.flatMap({ desk.key(n, $0) }) == nil else { throw WardError("\(to) has a key named \(n) already.") }
+                    p.keys.append(n)
+                    continue
+                }
+                if case .into(let s) = how, let has = desk.holder(of: n, in: s, old) {
+                    throw WardError(found.count == 1 && found[0].id == has.id ? "\(n) is in \(s) already." : "\(s) has a \(n) of its own already. Remove one of the two first.")
+                }
+                if let set, found.count > 1 { found = [desk.holder(of: n, in: set, old)!] }
+                guard found.count == 1 else {
+                    guard !found.isEmpty else { throw Self.meanwhile }
+                    throw WardError("There are \(found.count) different values of \(called(n)), in the sets \(found.map(\.name).sorted().joined(separator: " and ")). Say which one with \(moves ? "--set" : "--from").")
+                }
+                let was = found[0].sets(of: n)
+                var will = was
+                switch how {
+                case .into(let s): will = was == ["default"] ? [s] : was + [s]
+                case .outOf(let s): will.removeAll { $0 == s }; if will.isEmpty { will = ["default"] }
+                case .space: break
+                }
+                if let there, let s = will.first(where: { s in desk.holder(of: n, in: s, there).map { $0.id != found[0].id } ?? false }) {
+                    throw WardError("\(to)/\(s) has a \(n) already. Remove one of the two first.")
+                }
+                p.steps.append(Step(variable: n, was: was, will: will))
+            }
+            // How each set they go to is to ask.
+            for s in Set(p.steps.flatMap(\.will)).sorted() {
+                let now = there.flatMap { desk.set(s, $0) }?.always
+                let goes: Bool = { switch how { case .into(let x): x == s; case .outOf: false; case .space: true } }()
+                // A new set asks as the one in its place did.
+                let before = moves ? desk.set(s, old)?.always : p.steps.contains { $0.will == [s] && $0.was == ["default"] } ? desk.set("default", old)?.always : nil
+                p.flags[s] = (goes ? always : nil) ?? now ?? before ?? false
+                if let now, now != p.flags[s] {
+                    if now { p.stops = true } else { p.starts = true; p.whole = !desk.next.variables(in: s, space: there!.id).isEmpty }
+                }
+            }
+            for step in p.steps {
+                let asked = desk.next.asks(step.variable, in: step.was[0], space: old.id), will = step.will.contains { p.flags[$0]! }
+                if asked, !will {
+                    if case .outOf = how {} else if always == nil {
+                        throw WardError("\(step.variable) asks every time, and \(to)/\(step.will.last!) doesn't. Add --always to have all of that set ask, or --no-always to have \(step.variable) stop.")
+                    }
+                    p.stops = true
+                }
+                if !asked, will { p.starts = true }
+            }
+            for k in p.keys { if let always, let now = desk.key(k, old)?.always, now != always { if now { p.stops = true } else { p.starts = true } } }
+            return p
+        }
+
+        let was = try plan(), what = was.keys.map { "the SSH key \($0)" } + was.steps.map(\.variable), list = what.joined(separator: ", ")
+        // What becomes of them comes first, as a long prompt is cut short.
+        let place: String, purpose: String
+        switch how {
+        case .into(let s): (place, purpose) = ("put in \(to)/\(s)", "PUT in \(to)/\(s)")
+        case .outOf(let s): (place, purpose) = ("taken out of \(to)/\(s)", "TAKE out of \(to)/\(s)")
+        case .space: (place, purpose) = ("from \(old.name) to \(to)", "MOVE from \(old.name) to \(to)")
+        }
+        let asks = was.stops ? ", to STOP asking every time" : was.whole ? ", and have ALL of it ask every time" : was.starts ? ", to ask EVERY time" : ""
+        let spaces = try known(old.name)
+        let (space, keys) = try enter(to, and: spaces, &desk.next, for: caller, purpose: "\(purpose)\(asks): \(list.count > 80 ? "\(what.count) of them" : list)", once: true)
+        desk.keys = keys
+        // Another Mac's changes may have come in with that.
+        guard try plan() == was else { throw Self.meanwhile }
+
+        for k in was.keys {
+            let key = desk.key(k, old)!, secret = try desk.secret(key)
+            var moved = key
+            (moved.id, moved.space, moved.always, moved.updated) = (Crypto.newID(), space.id, always ?? key.always, Date())
+            try desk.place(moved, secret, in: space, ["always", "name"])
+            desk.next.removeItem(key.id)
+        }
+        for step in was.steps {
+            let v = step.variable, home = step.will[0], also = Array(step.will.dropFirst())
+            var from = desk.holder(of: v, in: step.was[0], old)!
+            var values = try desk.values(from)
+            if moves || home != from.name {
+                guard let value = values.removeValue(forKey: v) else { throw Self.meanwhile }
+                try desk.put(from, values, in: old)
+                var target = desk.set(home, space) ?? Self.newSet(home, in: space)
+                (target.always, target.also) = (was.flags[home]!, (target.also ?? [:]).merging([v: also]) { $1 })
+                try desk.put(target, desk.values(target).merging([v: value]) { $1 }, in: space)
+            } else {
+                from.also = (from.also ?? [:]).merging([v: also]) { $1 }
+                try desk.put(from, values, in: old)
+            }
+        }
+        for s in Set(was.steps.flatMap(\.will)) {
+            // Put down again, so that another Mac that drops the set meanwhile does not take its `always` along.
+            var item = desk.set(s, space) ?? Self.newSet(s, in: space)
+            item.always = was.flags[s]!
+            try desk.put(item, desk.values(item), in: space)
+        }
+        desk.clear(old)
+        try commit(desk.next)
+        lock.withLock { note("moved", caller, "\(list): \(place)") }
+        let sets: [String] = { switch how { case .into(let s): [s]; default: Set(was.steps.flatMap(\.will)).sorted() } }()
+        return (was.keys.compactMap { desk.key($0, space) } + sets.compactMap { desk.set($0, space) }, to)
     }
 
     private static func checkName(_ name: String) throws {
@@ -750,33 +1005,17 @@ public final class Broker {
     }
 
     private func change(name: String, kind: Item.Kind, space spaceName: String, for caller: Caller, purpose: String, once: Bool = false,
-                        setting: [String] = [], _ body: (Item?, (Item) throws -> Data) throws -> (Data, Item)) throws -> Item {
+                        _ body: (Item?, (Item) throws -> Data) throws -> (Data, Item)) throws -> Item {
         try Self.checkName(name)
-        guard !spaceName.isEmpty, spaceName.count <= 80, plain(spaceName, max: 80) == spaceName else { throw WardError("That space's name cannot be used.") }
         writing.lock()
         defer { writing.unlock() }
         var next = lock.withLock { ring }
-        let space: Space, key: SymmetricKey
-        if !next.spaces(named: spaceName).isEmpty {
-            let homes = try known(spaceName)
-            let once = once || next.items.contains { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name && i.always }
-            let keys = try authorize(homes, for: caller, purpose: purpose, once: once)
-            Sync.resolve(&next, keys: held(and: keys))
-            (space, key) = (homes[0], keys[homes[0].id]!)
-        } else {
-            guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
-            let keys = try authorize([global], for: caller, purpose: purpose)
-            Sync.resolve(&next, keys: held(and: keys))
-            guard try Crypto.ownDevicesAreGenuine(next, global: keys[global.id]!) else {
-                throw WardError("The list of devices was changed outside Ward, so no new space was made.")
-            }
-            (space, key) = try Self.newSpace(spaceName, for: next.devices)
-            next.spaces.append(space)
-        }
+        let homes = next.spaces(named: spaceName)
+        let once = once || next.items.contains { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name && i.always }
+        let (space, keys) = try enter(spaceName, &next, for: caller, purpose: purpose, once: once)
+        let key = keys[space.id]!
         let old = next.items.first { $0.space == space.id && $0.kind == kind && $0.name == name }
-        let was = kind == .env ? try old.map { try decode(Crypto.open($0, space: space, key: key)) } ?? [:] : [:]
         var (secret, item) = try body(old) { try Crypto.open($0, space: space, key: key) }
-        let now = kind == .env ? try decode(secret) : [:]
         item.space = space.id
         // Another Mac's change may have brought one of the new name while this one asked.
         guard item.name == name || !next.items.contains(where: { $0.id != item.id && $0.space == space.id && $0.kind == kind && $0.name == item.name }) else {
@@ -786,8 +1025,7 @@ public final class Broker {
         next.items.removeAll { $0.id == item.id }
         next.items.append(item)
         // What changed, for another Mac that changes something else in it meanwhile.
-        next.changed(item.id, Set(was.keys).union(now.keys).filter { was[$0] != now[$0] || setting.contains($0) }.map { "var:\($0)" }
-            + (old?.always != item.always ? ["always"] : []) + (old?.name != item.name ? ["name"] : []))
+        next.changed(item.id, (old?.always != item.always ? ["always"] : []) + (old?.name != item.name ? ["name"] : []))
         try commit(next)
         lock.withLock {
             if item.name != name { note("renamed", caller, "\(space.name)/\(name) to \(item.name)") }
@@ -796,18 +1034,59 @@ public final class Broker {
         return item
     }
 
-    /// Always asks: what is removed is gone from the copies as well.
+    /// Opens a space to change something in it, made if need be, and `others` with it. With `writing` held.
+    private func enter(_ name: String, and others: [Space] = [], _ next: inout Keyring, for caller: Caller, purpose: String, once: Bool) throws -> (Space, [String: SymmetricKey]) {
+        guard !name.isEmpty, name.count <= 80, plain(name, max: 80) == name else { throw WardError("That space's name cannot be used.") }
+        func open(_ first: [Space]) throws -> [String: SymmetricKey] {
+            let needs = others.reduce(into: first) { all, s in if !all.contains(where: { $0.id == s.id }) { all.append(s) } }
+            let keys = try authorize(needs, for: caller, purpose: purpose, once: once)
+            Sync.resolve(&next, keys: held(and: keys))
+            return keys
+        }
+        if !next.spaces(named: name).isEmpty {
+            let homes = try known(name)
+            return (homes[0], try open(homes))
+        }
+        guard let global = next.space(named: Space.global) else { throw WardError("The keyring has no global space.") }
+        var keys = try open([global])
+        guard try Crypto.ownDevicesAreGenuine(next, global: keys[global.id]!) else {
+            throw WardError("The list of devices was changed outside Ward, so no new space was made.")
+        }
+        let (space, key) = try Self.newSpace(name, for: next.devices)
+        next.spaces.append(space)
+        keys[space.id] = key
+        return (space, keys)
+    }
+
+    /// Always asks: what is removed is gone from the copies as well. A set's variables that are in
+    /// another too only leave this one.
     func remove(_ name: String, kind: Item.Kind, space spaceName: String, for caller: Caller) throws {
         writing.lock()
         defer { writing.unlock() }
         let homes = try known(spaceName)
-        var next = lock.withLock { ring }
-        func gone() -> [Item] { next.items.filter { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name } }
+        var desk = Desk(next: lock.withLock { ring })
+        func gone() -> [Item] { desk.next.items.filter { i in homes.contains { $0.id == i.space } && i.kind == kind && i.name == name } }
         guard !gone().isEmpty else { throw WardError("There is no \(plain(name, max: 60)) in \(spaceName).") }
-        let keys = try authorize(homes, for: caller, purpose: "REMOVE \(spaceName)/\(name) for good", once: true)
-        Sync.resolve(&next, keys: held(and: keys))
-        for item in gone() { next.removeItem(item.id) }
-        try commit(next)
+        let (home, keys) = try enter(spaceName, &desk.next, for: caller, purpose: "REMOVE \(spaceName)/\(name) for good", once: true)
+        desk.keys = keys
+        if kind == .env {
+            for item in desk.next.items where item.kind == .env && item.space == home.id && item.name != name && item.also?.values.contains(where: { $0.contains(name) }) == true {
+                var item = item
+                item.also = item.also!.mapValues { $0.filter { $0 != name } }
+                try desk.put(item, desk.values(item), in: home)
+            }
+            for item in gone() { // Its values that another set has too go there.
+                let values = try desk.values(item)
+                for (v, others) in (item.also ?? [:]).sorted(by: { $0.key < $1.key }) {
+                    guard let first = others.first, let value = values[v] else { continue }
+                    var target = desk.set(first, home) ?? Self.newSet(first, in: home, always: item.always)
+                    target.also = (target.also ?? [:]).merging([v: Array(others.dropFirst())]) { $1 }
+                    try desk.put(target, desk.values(target).merging([v: value]) { mine, _ in mine }, in: home)
+                }
+            }
+        }
+        for item in gone() { desk.next.removeItem(item.id) }
+        try commit(desk.next)
         lock.withLock { note("removed", caller, "\(spaceName)/\(name)") }
     }
 

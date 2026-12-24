@@ -72,6 +72,47 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.sync() + b.sync(), [])
         return (a, b)
     }
+    func testSharedSetsAreTheSameOnEveryMac() throws {
+        let (a, b) = try two()
+        func shift(_ m: Mac, _ n: String, _ how: Broker.Shift, always: Bool? = nil) throws { _ = try m.broker.shift([n], in: nil, of: ["global"], how, always: always, for: m.who); _ = m.broker.whenSynced() }
+        func same(_ line: UInt = #line) throws {
+            for _ in 0..<3 { try a.openAll(); try b.openAll() }
+            XCTAssertEqual(try a.view(), try b.view(), line: line)
+            XCTAssertEqual(a.sync() + b.sync(), [], line: line)
+        }
+        func format() throws -> Int { struct F: Decodable { var format: Int }; return try cloud.fetch().values.map { try JSONDecoder.stable.decode(F.self, from: $0).format }.max()! }
+        XCTAssertEqual(try format(), 1)
+        try shift(a, "A", .into("one"), always: true)
+        XCTAssertEqual(try format(), 1)
+        try shift(a, "A", .into("two"))
+        XCTAssertEqual(try format(), 3) // An older Ward says to update it.
+        try same()
+        XCTAssertEqual(try b.get(set: "two"), ["A": "1"])
+        XCTAssertEqual(b.broker.items.first { $0.item.name == "one" }?.item.always, true)
+
+        // At once: a new value on one, another set on the other. Both stay.
+        try a.set(["A": "2"], set: "two"); try shift(b, "A", .into("three"))
+        try same()
+        for s in ["one", "two", "three"] { XCTAssertEqual(try a.get(set: s), ["A": "2"], s) }
+        // And the other way round, as which of the two versions is merged into which depends on who was later.
+        try shift(a, "A", .into("four")); try b.set(["A": "3"], set: "two")
+        try same()
+        for s in ["one", "two", "three", "four"] { XCTAssertEqual(try b.get(set: s), ["A": "3"], s) }
+        try b.set(["A": "4"], set: "two"); try b.set(["A": "5"], set: "two"); try shift(a, "A", .into("five"))
+        try same()
+        for s in ["one", "four", "five"] { XCTAssertEqual(try b.get(set: s), ["A": "5"], s) }
+        // At once: the last one out of a set, and another into it. The set is back as it was, and still asks.
+        try shift(a, "B", .into("strict"), always: true); try same()
+        try a.set(["C": "3", "D": "4"]); try shift(a, "C", .into("cs")); try same()
+        try shift(a, "B", .outOf("strict")); try shift(b, "C", .into("strict"))
+        try same()
+        XCTAssertEqual(try b.get(set: "strict"), ["B": "1", "C": "3"])
+        XCTAssertEqual(a.broker.items.first { $0.item.name == "strict" }?.item.always, true)
+        // At once into two different sets: it is in one place or in both, and the same on both.
+        try shift(a, "C", .into("x")); try shift(b, "C", .into("y")); try same()
+        XCTAssertEqual(try a.get(set: "cs"), ["C": "3"])
+    }
+
     /// Until nothing is left to tell.
     func settle(_ macs: Mac...) throws { try settle(macs) }
     func settle(_ macs: [Mac]) throws { for _ in 0..<4 { for m in macs { try m.openAll() } } }

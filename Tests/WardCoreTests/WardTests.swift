@@ -570,6 +570,152 @@ final class WardTests: XCTestCase {
         XCTAssertTrue(b.items.isEmpty)
     }
 
+    // MARK: sets
+
+    func shift(_ b: Broker, _ names: [String], from set: String? = nil, of space: String = "global", _ how: Broker.Shift, always: Bool? = nil) throws {
+        _ = try b.shift(names, in: set, of: [space], how, always: always, for: outside)
+    }
+    func read(_ b: Broker, _ set: String = "default", _ space: String = "global") -> [String: String]? { try? b.variables(set: set, in: space, for: outside, purpose: "x") }
+    func asks(_ body: () throws -> Void) rethrows -> Int { let n = approver.reasons.count; try body(); return approver.reasons.count - n }
+
+    func testAVariableIsInSeveralSetsWithOneValue() throws {
+        let b = try broker()
+        try set(b, ["A": "1", "B": "2", "C": "3"], "global")
+        XCTAssertEqual(try asks { try shift(b, ["A", "B"], .into("one")) }, 1)
+        XCTAssertEqual(approver.reasons.last!.contains("PUT in global/one: A, B"), true, approver.reasons.last!)
+        XCTAssertEqual(read(b), ["C": "3"])
+        XCTAssertEqual(read(b, "one"), ["A": "1", "B": "2"])
+        try shift(b, ["A"], .into("two"))
+        XCTAssertEqual(read(b, "one"), ["A": "1", "B": "2"])
+        XCTAssertEqual(read(b, "two"), ["A": "1"])
+        XCTAssertEqual(b.items.first { $0.item.name == "two" }?.item.variables, ["A"])
+        XCTAssertEqual(try home.load().items.filter { $0.variables.contains("A") }.count, 1)
+        // Set through either, it is new in both, and the prompt says so.
+        try set(b, ["A": "new", "D": "4"], "global", set: "two")
+        XCTAssertEqual(read(b, "one")?["A"], "new")
+        XCTAssertEqual(read(b, "two"), ["A": "new", "D": "4"])
+        XCTAssertNil(read(b, "one")?["D"])
+        XCTAssertEqual(try b.variables(set: "two", in: nil, for: outside, purpose: "x", one: "A"), ["A": "new"])
+        XCTAssertEqual(read(try broker(), "two"), ["A": "new", "D": "4"]) // It is saved.
+
+        // Out of the set that has the value, then of its last.
+        try shift(b, ["A"], .outOf("one"))
+        XCTAssertEqual(read(b, "one"), ["B": "2"])
+        XCTAssertEqual(read(b, "two"), ["A": "new", "D": "4"])
+        try shift(b, ["A"], .outOf("two"))
+        XCTAssertEqual(read(b, "two"), ["D": "4"])
+        XCTAssertEqual(read(b), ["A": "new", "C": "3"])
+        try shift(b, ["D"], .outOf("two"))
+        XCTAssertFalse(b.items.contains { $0.item.name == "two" }) // An empty set is gone.
+    }
+
+    func testWhatCannotBeMovedIsRefusedWithoutAsking() throws {
+        let b = try broker(), key = try makeKey("ed25519")
+        _ = try b.addKey(name: "k", wire: key.wire, space: "global", always: false, for: outside)
+        try set(b, ["A": "1", "B": "2"], "global"); try set(b, ["A": "own"], "global", set: "one"); try set(b, ["B": "own"], "global", set: "two")
+        try set(b, ["A": "there"], "strata")
+        let before = try home.load()
+        XCTAssertEqual(try asks {
+            for (n, how) in [("A", Broker.Shift.into("one")), ("A", .into("default")), ("A", .into("a b")), ("none", .into("one")), ("k", .into("one")), ("A", .outOf("two")), ("A", .outOf("default")),
+                             ("A", .outOf("one")), ("A", .space("global")), ("none", .space("strata"))] {
+                XCTAssertThrowsError(try shift(b, [n], how), "\(n) \(how)")
+            }
+            XCTAssertThrowsError(try shift(b, ["B"], from: "two", .into("default"))) { XCTAssertTrue("\($0.localizedDescription)".contains("--rm-set")) }
+            XCTAssertThrowsError(try shift(b, ["A"], .into("three"))) // Which of the two?
+            XCTAssertThrowsError(try shift(b, ["A"], from: "default", .space("strata"))) // It has one.
+            XCTAssertThrowsError(try shift(b, ["B", "none"], .into("three")))
+            XCTAssertThrowsError(try shift(b, [], .space("strata")))
+            XCTAssertThrowsError(try shift(b, [], from: "none", .space("strata")))
+        }, 0)
+        approver.answer = { throw Refusal() }
+        XCTAssertThrowsError(try shift(b, ["B"], from: "default", .into("three")))
+        XCTAssertEqual(try home.load().items, before.items)
+        approver.answer = {}
+        try shift(b, ["A"], from: "default", .into("three"))
+        XCTAssertEqual(read(b, "one"), ["A": "own"])
+        XCTAssertEqual(read(b, "three"), ["A": "1"])
+    }
+
+    func testTheStrictestSetOfAVariableDecides() throws {
+        let b = try broker()
+        try set(b, ["A": "1", "B": "2"], "global")
+        try shift(b, ["A"], .into("strict"), always: true)
+        XCTAssertTrue(approver.reasons.last!.contains("to ask EVERY time"))
+        XCTAssertEqual(asks { _ = read(b); _ = read(b) }, 0)
+        try shift(b, ["A"], .into("loose"))
+        XCTAssertEqual(asks { _ = read(b, "loose"); _ = read(b, "loose") }, 2)
+        try set(b, ["C": "3"], "global", set: "loose")
+        XCTAssertEqual(try asks { _ = try b.variables(set: "loose", in: nil, for: outside, purpose: "x", one: "C") }, 0) // Not one of those.
+        XCTAssertTrue(try b.list("A", set: "loose")[0].item.always)
+        XCTAssertFalse(try b.list("C", set: "loose")[0].item.always)
+        XCTAssertEqual(try asks { try set(b, ["A": "4"], "global", set: "loose") }, 1)
+
+        // What stops asking is said, and is not by chance.
+        try shift(b, ["A"], .outOf("strict"))
+        XCTAssertTrue(approver.reasons.last!.contains("STOP asking"))
+        XCTAssertEqual(asks { _ = read(b, "loose") }, 0)
+        _ = try b.setAlways(true, name: "default", kind: .env, space: "global", for: outside)
+        XCTAssertEqual(try asks { XCTAssertThrowsError(try shift(b, ["B"], .into("loose"))) }, 0)
+        try shift(b, ["B"], .into("loose"), always: false)
+        XCTAssertTrue(approver.reasons.last!.contains("STOP asking"))
+        // All of a set there already is made to ask.
+        try set(b, ["D": "1"], "global")
+        try shift(b, ["D"], .into("loose"), always: true)
+        XCTAssertTrue(approver.reasons.last!.contains("ALL of it"))
+        // A new set asks as the one it came from did.
+        try set(b, ["E": "1"], "global", always: true)
+        try shift(b, ["E"], .into("fresh"))
+        XCTAssertEqual(asks { _ = read(b, "fresh") }, 1)
+    }
+
+    func testMovingToAnotherSpaceTakesTheSetsAlong() throws {
+        let b = try broker(), key = try makeKey("ed25519")
+        let item = try b.addKey(name: "k", wire: key.wire, space: "global", always: true, for: outside)
+        try set(b, ["A": "1", "B": "2", "C": "3"], "global")
+        try shift(b, ["A", "B"], .into("one"), always: true); try shift(b, ["A"], .into("two"))
+        try shift(b, ["A", "C", "k"], .space("strata")) // A new one.
+        XCTAssertTrue(approver.reasons.last!.contains("MOVE from global to strata"))
+        XCTAssertEqual(read(b, "one"), ["B": "2"])
+        XCTAssertNil(read(b, "two")); XCTAssertNil(read(b))
+        XCTAssertEqual(read(b, "one", "strata"), ["A": "1"]); XCTAssertEqual(read(b, "two", "strata"), ["A": "1"]); XCTAssertEqual(read(b, "default", "strata"), ["C": "3"])
+        XCTAssertTrue(try b.list("A", set: "two", space: "strata")[0].item.always)
+        let moved = b.items.filter { $0.item.kind == .ssh }
+        XCTAssertEqual(moved.map(\.space), ["strata"]); XCTAssertTrue(moved[0].item.always)
+        _ = try b.sign(Data("x".utf8), with: item.publicKey!, flags: 0, for: strata)
+        // A whole set.
+        try shift(b, [], from: "one", .space("sylo"))
+        XCTAssertEqual(read(b, "one", "sylo"), ["B": "2"])
+        XCTAssertNil(read(b, "one"))
+        for c in Copies.all(home) { XCTAssertFalse(try home.load(c.file).items.contains { i in i.variables.contains("B") && (try? home.load().space(id: i.space)?.name) == "global" }) }
+    }
+
+    func testRemovingASetKeepsWhatAnotherHas() throws {
+        let b = try broker()
+        try set(b, ["A": "1", "B": "2"], "global", set: "one")
+        try shift(b, ["A"], .into("two")); try shift(b, ["A"], .into("three"))
+        try b.remove("one", kind: .env, space: "global", for: outside)
+        XCTAssertNil(read(b, "one")); XCTAssertEqual(read(b, "two"), ["A": "1"]); XCTAssertEqual(read(b, "three"), ["A": "1"])
+        try b.remove("three", kind: .env, space: "global", for: outside)
+        XCTAssertNil(read(b, "three")); XCTAssertEqual(read(b, "two"), ["A": "1"])
+        try shift(b, ["A"], .into("four"))
+        try b.removeVariable("A", set: "four", space: "global", for: outside)
+        XCTAssertTrue(approver.reasons.last!.contains("global/four and global/two"))
+        XCTAssertTrue(b.items.isEmpty)
+    }
+
+    func testTheSetsOfAVariableCannotBeChangedInTheFile() throws {
+        let b = try broker()
+        try set(b, ["A": "1"], "global", set: "one", always: true)
+        XCTAssertEqual(try home.load().version, 1) // As before, until something is shared.
+        try shift(b, ["A"], .into("two"))
+        var ring = try home.load()
+        XCTAssertEqual(ring.version, 4)
+        let at = ring.items.firstIndex { $0.variables == ["A"] }!
+        ring.items[at].also = ["A": ["two", "loose"]]
+        try home.save(ring)
+        XCTAssertNil(read(try broker(), "loose"))
+    }
+
     // MARK: the small parts
 
     func testEnvFiles() throws {

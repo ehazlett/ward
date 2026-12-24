@@ -132,12 +132,16 @@ enum AgentProtocol {
 
 /// What the ward command, Herdr and a phone say to the broker, as JSON.
 public struct Request: Codable {
-    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush }
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush }
     public var verb: Verb
     /// A key's or a variable's name.
     public var name: String?
     /// For rename: the name to give it.
     public var to: String?
+    /// For move: the keys and variables, or none for all of `set`. They go to a space, `to`, or into or out of a set.
+    public var names: [String]?
+    public var intoSet: String?
+    public var outOfSet: String?
     /// The set of variables meant; "default" when nil.
     public var set: String?
     public var space: String?
@@ -243,11 +247,23 @@ enum Control {
             let all = broker.items.filter { places.contains($0.space) }
             guard let to = places.first(where: { p in all.contains { $0.space == p && $0.item.kind == kind && $0.item.name == wanted } }) else {
                 if let n = q.name, let set = all.first(where: { $0.item.variables.contains(n) })?.item.name {
-                    throw WardError("Variables ask as a set, and \(plain(n, max: 60)) is in \(set). For all of it: ward update --set \(set)")
+                    let how = q.always == false ? "--no-always" : "--always"
+                    throw WardError("Variables ask as a set, and \(plain(n, max: 60)) is in \(set). For all of it: ward update --set \(set) \(how). To put it in another set: ward update \(plain(n, max: 60)) --set NAME \(how)")
                 }
                 throw WardError("There is no \(kind == .ssh ? "key" : "set") named \(plain(wanted, max: 60)) in \(places.map { plain($0, max: 80) }.joined(separator: " or ")).")
             }
-            r.items = [listed(try broker.setAlways(q.always ?? true, name: wanted, kind: kind, space: to, for: caller), to)]
+            let item = try broker.setAlways(q.always ?? true, name: wanted, kind: kind, space: to, for: caller)
+            r.items = kind == .ssh ? [listed(item, to)] : try broker.list(set: wanted, space: to).map { listed($0.item, $0.space) }
+        case .move:
+            let how: Broker.Shift
+            switch (q.to, q.intoSet, q.outOfSet) {
+            case (let s?, nil, nil): how = .space(s)
+            case (nil, let s?, nil): how = .into(s)
+            case (nil, nil, let s?): how = .outOf(s)
+            default: throw WardError("Say where to: a space, or into or out of a set.")
+            }
+            let done = try broker.shift(q.names ?? [], in: q.set, of: places(), how, always: q.always, for: caller), now = try broker.list(space: done.space)
+            r.items = done.sets.map { i in listed(now.first { $0.item.id == i.id }?.item ?? i, done.space) }
         case .rename:
             guard let new = q.to else { throw WardError("A new name is needed.") }
             let old = try name(), places = places(), all = broker.items
@@ -268,11 +284,20 @@ enum Control {
                 try broker.remove(set, kind: .env, space: place, for: caller)
                 break
             }
+            // Told no set, the default one's before one in a set.
+            let sets = here.filter { $0.kind == .env && $0.variables.contains(name) }
+            let set = q.set ?? (sets.contains { $0.name == "default" } ? "default" : sets.first?.name ?? "default")
             let isKey = q.set == nil && here.contains { $0.kind == .ssh && $0.name == name }
-            let isVariable = here.contains { $0.kind == .env && $0.name == q.set ?? "default" && $0.variables.contains(name) }
-            if isKey && isVariable { throw WardError("\(name) is both a key and a variable. For the variable, add --set default.") }
-            if isKey { try broker.remove(name, kind: .ssh, space: place, for: caller) }
-            else { try broker.removeVariable(name, set: q.set ?? "default", space: place, for: caller) }
+            if isKey && !sets.isEmpty { throw WardError("\(name) is both a key and a variable. For the variable, add --set \(set).") }
+            if isKey { try broker.remove(name, kind: .ssh, space: place, for: caller); break }
+            let others = broker.sets(with: name, as: set, space: place).filter { $0 != set }
+            if let told = q.set, !others.isEmpty {
+                throw WardError("\(name) is in \(others.joined(separator: " and ")) too. To take it out of \(told) only: ward update \(name) --rm-set \(told). To delete it from all: ward rm \(name)")
+            }
+            if q.set == nil, set != "default", let other = sets.first(where: { $0.name != set && !others.contains($0.name) }) {
+                throw WardError("There are different values of \(name), in the sets \(set) and \(other.name). Say which one with --set.")
+            }
+            try broker.removeVariable(name, set: set, space: place, for: caller)
         case .phone: throw WardError("The phone's request is missing.")
         case .testPush: r.values = try broker.testPush()
         case .unpair: try broker.unpair(name(), for: caller)

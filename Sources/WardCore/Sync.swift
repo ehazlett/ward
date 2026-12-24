@@ -34,7 +34,8 @@ extension Seen {
 /// An item's history, kept beside it: inside, it would change what is authenticated with the secret.
 struct Mark: Codable, Equatable {
     var seen: Seen = [:]
-    /// "always", "name", and "var:X" for each variable, also one since removed.
+    /// "always", "name", and for each variable, also one since removed, "var:X" and, once it was in
+    /// other sets, "in:X".
     var fields: [String: Stamp] = [:]
     /// Changes to a variable that gave way to another made at the same time, until it is set again.
     var lost: [String: Stamp] = [:]
@@ -123,8 +124,9 @@ struct Snapshot: Codable, Equatable {
 }
 
 struct Envelope: Codable {
-    static let format = 2
-    /// 2 once a space had another key: a Ward from before that would mix them up.
+    static let format = 3
+    /// 2 once a space had another key: a Ward from before that would mix them up. 3 with a variable in
+    /// several sets, which one from before that could not open.
     var format = 1
     var from: String
     var body: Data
@@ -223,14 +225,14 @@ enum Sync {
         guard try Crypto.devicesAreGenuine(ring, global: global) else { throw WardError("The list of devices was changed outside Ward.") }
         let made = try Signer.make(for: own)
         ring.me = own.id
-        ring.version = 2 // An older Ward would drop what follows when it saves, so it must refuse.
+        ring.version = max(ring.version, 2) // An older Ward would drop what follows when it saves, so it must refuse.
         ring.devices[at].signer = made.publicKey
         ring.sync = SyncState(signer: made.signer)
         ring.devicesTag = try Crypto.devicesTag(ring.devices, global: global)
         for item in ring.items { ring.changed(item.id, fields(of: item)) }
     }
 
-    static func fields(of item: Item) -> [String] { ["always", "name"] + item.variables.map { "var:\($0)" } }
+    static func fields(of item: Item) -> [String] { ["always", "name"] + item.variables.map { "var:\($0)" } + (item.also ?? [:]).keys.sorted().map { "in:\($0)" } }
 
     /// A keyring for a new Mac, from what the others published, opened with the recovery code.
     static func join(_ files: [String: Data], code: String, device: Device) throws -> Keyring {
@@ -406,6 +408,7 @@ enum Sync {
         ring.sync!.removed.merge(s.removed) { $0.joined($1) }
         for r in s.removals ?? [] where ring.sync!.removals?.contains(where: { $0.device == r.device }) != true { ring.sync!.removals = (ring.sync!.removals ?? []) + [r] }
         if ring.spaces.contains(where: { $0.generation != nil }) { ring.version = max(ring.version, 3) }
+        if s.items.contains(where: { $0.item.also != nil }) { ring.version = Keyring.newest }
         let theirs = Dictionary(grouping: s.items) { $0.item.id }
         var ids = ring.items.map(\.id)
         for v in s.items where !ids.contains(v.item.id) { ids.append(v.item.id) }
@@ -467,7 +470,7 @@ enum Sync {
         ring.sync!.others = try ring.sync!.others.map { Version(item: try again($0.item), mark: $0.mark) }
         ring.sync!.gone = Array(Set(ring.sync!.gone).union([device.id])).sorted()
         ring.sync!.removals = (ring.sync!.removals ?? []) + [Removal(device: device.id, keep: keep, proofs: proofs)]
-        ring.version = 3
+        ring.version = max(ring.version, 3)
         ring.devicesTag = try Crypto.devicesTag(ring.devices, global: new[ring.space(named: Space.global)!.id]!)
     }
 
@@ -579,6 +582,8 @@ enum Sync {
             }
             secret = try JSONEncoder.stable.encode(all)
             item.variables = all.keys.sorted()
+            let also = all.keys.reduce(into: [String: [String]]()) { $0[$1] = (later("in:\($1)") ? b.item : a.item).also?[$1] }
+            item.also = also.isEmpty ? nil : also
         }
         return Version(item: try Crypto.seal(secret, into: item, space: space, key: key), mark: mark)
     }
@@ -613,7 +618,7 @@ enum Sync {
         ring.sync = s
         (snapshot.counter, snapshot.clock) = (s.counter, s.clock)
         let body = try JSONEncoder.stable.encode(snapshot)
-        let data = try JSONEncoder.stable.encode(Envelope(format: ring.spaces.contains { $0.generation != nil } ? 2 : 1, from: me.id, body: body, signature: s.signer.sign(Envelope.signed(body, from: me.id))))
+        let data = try JSONEncoder.stable.encode(Envelope(format: ring.shares ? 3 : ring.spaces.contains { $0.generation != nil } ? 2 : 1, from: me.id, body: body, signature: s.signer.sign(Envelope.signed(body, from: me.id))))
         guard data.count <= limit else { throw WardError("The keyring is too large to sync.") }
         return (name, data)
     }

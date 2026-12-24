@@ -17,6 +17,8 @@ Keys and variables:
   pub NAME               Print an SSH public key
   rename NAME NEW        Rename an SSH key
   update NAME            Turn --always or --no-always on for a key (--set for variables)
+  update NAME... --set S Put variables in a set (--rm-set to take them out)
+  mv NAME... --to SPACE  Move keys or variables to another space (--set for a whole set)
   rm NAME                Delete a key or variable
 
 Locking:
@@ -78,7 +80,7 @@ struct Arguments {
         while let a = rest.popFirst() {
             if a == "--" { command = Array(rest); break }
             switch a {
-            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--check", "--relay":
+            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay":
                 guard let v = rest.popFirst() else { fail("\(a) needs a value.", 2) }
                 options[a] = v
             case "-h": flags.insert("--help")
@@ -329,10 +331,30 @@ func main() throws {
     case "update":
         let set = args.options["--set"], name = set == nil ? args.word(1, "The key's name") : nil
         let on = args.flags.contains("--always"), off = args.flags.contains("--no-always")
+        let names = Array(args.words.dropFirst()), out = args.options["--rm-set"]
+        if out != nil || (set != nil && !names.isEmpty) {
+            guard !names.isEmpty else { fail("Say which variables, as in: ward update API_TOKEN --rm-set \(out!)", 2) }
+            guard out == nil || set == nil else { fail("Give --set or --rm-set, not both.", 2) }
+            guard out == nil || !(on || off) else { fail("--always and --no-always go with --set.", 2) }
+            guard !(on && off) else { fail("Say --always or --no-always, not both.", 2) }
+            let items = try ask(.move) { ($0.names, $0.intoSet, $0.outOfSet, $0.set, $0.always) = (names, set, out, args.options["--from"], on ? true : off ? false : nil) }.items!
+            let what = names.joined(separator: ", ")
+            if let out { print("Took \(what) out of \(items[0].space)/\(out). Now in: \(items.map(\.name).joined(separator: ", "))") }
+            else { print("Put \(what) in \(items[0].space)/\(items[0].name), which asks \(items[0].always ? "every time" : "only while \(items[0].space) is locked").") }
+            break
+        }
         guard args.words.count <= (set == nil ? 2 : 1) else { fail("Give one key's name, or --set and a set's.", 2) }
         guard on != off else { fail("Say --always or --no-always, as in: ward update \(name ?? "--set \(set!)") --always", 2) }
         let i = try ask(.update) { $0.name = name; $0.always = on }.items![0]
+        if off, i.always { print("That is off for \(i.space)/\(i.name), but it still asks every time: something in it is in a set that does."); break }
         print("\(i.space)/\(i.name) \(i.always ? "asks every time" : "asks only while \(i.space) is locked").")
+    case "mv":
+        let names = Array(args.words.dropFirst()), on = args.flags.contains("--always"), off = args.flags.contains("--no-always")
+        guard let to = args.options["--to"], !names.isEmpty || args.options["--set"] != nil else { fail("Say what to move and where, as in: ward mv API_TOKEN --to web", 2) }
+        guard !(on && off) else { fail("Say --always or --no-always, not both.", 2) }
+        for i in try ask(.move, { ($0.names, $0.to, $0.always) = (names, to, on ? true : off ? false : nil) }).items! {
+            print("Moved to \(i.space)/\(i.name), which asks \(i.always ? "every time" : "only while \(i.space) is locked").")
+        }
     case "rename":
         let name = args.word(1, "The key's name"), new = args.word(2, "Its new name")
         guard args.words.count == 3, args.options["--set"] == nil else { fail("Give an SSH key's name and its new one, as in: ward rename github work", 2) }

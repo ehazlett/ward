@@ -63,10 +63,19 @@ public struct Item: Codable, Equatable {
     public var publicKey: Data?
     public var variables: [String]
     public var updated: Date
+    /// Of a set's variables, those that are in other sets of its space too, and which. The value is only
+    /// here. Such a set has a record of its own even with no value in it, for its `always`. Nil when there
+    /// are none, which is not encoded, so what older Wards sealed still opens.
+    var also: [String: [String]]?
     var sealed: Data = Data()
+
+    /// The sets a variable here is in, this one first.
+    func sets(of variable: String) -> [String] { [name] + (also?[variable] ?? []) }
 }
 
 struct Keyring: Codable, Equatable {
+    /// The format: 4 with a variable in several sets, so that a Ward from before refuses it.
+    static let newest = 4
     var version = 1
     var devices: [Device] = []
     var spaces: [Space] = []
@@ -80,6 +89,20 @@ struct Keyring: Codable, Equatable {
 
     func space(named name: String) -> Space? { spaces.first { $0.name == name } }
     func space(id: String) -> Space? { spaces.first { $0.id == id } }
+
+    /// Every version of the sets in a space, those not combined yet included.
+    private func records(_ space: String) -> [Item] { (items + (sync?.others.map(\.item) ?? [])).filter { $0.kind == .env && $0.space == space } }
+
+    /// The variables in a set, wherever in its space their values are.
+    func variables(in set: String, space: String) -> [String] {
+        records(space).reduce(into: Set<String>()) { all, i in all.formUnion(i.variables.filter { i.sets(of: $0).contains(set) }) }.sorted()
+    }
+    /// Whether a variable of a set asks every time: any set its value is in can have it do so.
+    func asks(_ variable: String, in set: String, space: String) -> Bool {
+        let all = records(space), strict = Set(all.filter(\.always).map(\.name))
+        return all.contains { $0.variables.contains(variable) && $0.sets(of: variable).contains(set) && !strict.isDisjoint(with: $0.sets(of: variable)) }
+    }
+    var shares: Bool { items.contains { $0.also != nil } || sync?.others.contains { $0.item.also != nil } == true }
 }
 
 enum Crypto {

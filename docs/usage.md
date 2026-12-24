@@ -24,6 +24,30 @@ ward set API_TOKEN --set prod
 ward run --set prod -- make deploy
 ```
 
+Put variables you already have in a set, or take them out:
+
+```sh
+ward update DB_USER DB_PASSWORD --set prod --always
+ward update DB_USER --rm-set prod
+```
+
+A variable in a set is no longer in the default one, so plain `ward run` doesn't get it. It can be in several
+sets: they share one value, so changing it in one changes it in all. It asks every time if any of its sets does.
+Out of its last set, it goes back to the default one. `--always` applies to the whole set.
+
+Two sets can still have different values under the same name, if you `ward set` each of them. Use `--from SET` to
+say which one you mean. `ward rm NAME` deletes a variable from every set that shares it.
+
+## Moving to another space
+
+```sh
+ward mv API_TOKEN github --to web     # variables and SSH keys
+ward mv --set prod --to web           # a whole set
+```
+
+Variables stay in their sets. Ward makes the space if needed. Changing a variable's sets and moving to another
+space always ask for Touch ID.
+
 ## Asking every time
 
 Add `--always` to be asked on every use, even while the space is unlocked:
@@ -49,6 +73,9 @@ backup, so don't store the two together. To restore on a new Mac, run `ward reco
 
 Run `ward sync start` on your first Mac. On each new one, run `ward sync join` before `ward install`, and enter
 your recovery code. After that, unlock the global space on the first Mac so it can accept the new one.
+
+Keep Ward up to date on all of them. Once a variable is in several sets, a Mac with Ward 1.0 stops syncing until you
+update it.
 
 Every Mac has a full copy and works offline. If two of them change the same variable at the same time, Ward
 keeps one value and tells you which in `ward status`.

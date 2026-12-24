@@ -77,9 +77,24 @@ ok "always off" "$("$W" update two --no-always)$("$W" ls)" "global/two asks only
 if "$W" ls | grep 'two ' | grep -q always; then echo "FAIL  still always asks"; fails=1; fi
 ok "always on" "$("$W" update one --always)$("$W" ls | grep 'one ')" "always asks"
 ok "always for a set" "$("$W" update --set prod --space other --always)" "other/prod asks every time"
-ok "a variable's name points to its set" "$("$W" update TOKEN --always 2>&1 || true)" "ward update --set default"
+ok "a variable's name points to its set" "$("$W" update TOKEN --always 2>&1 || true)" "ward update --set default --always"
 ok "update needs to know what" "$("$W" update one 2>&1 || true)" "--always or --no-always"
 "$W" update one --no-always >/dev/null; "$W" update --set prod --space other --no-always >/dev/null
+printf '1\n2\n' | "$W" set S1 S2 --global >/dev/null
+ok "put variables in a set" "$("$W" update S1 S2 --set aws --always)$("$W" run --set aws -- sh -c 'echo $S1$S2')" "global/aws, which asks every time.12"
+ok "its prompt says so" "$(grep -c 'PUT in global/aws, to ask EVERY time: S1, S2' "$T/prompts")" 1
+ok "they left the default one" "$("$W" run -- sh -c 'echo "/${S1-gone}"')$("$W" get S1 2>&1 || true)" "/goneward: There is no variable S1 in global. It is in the set aws"
+ok "in two sets" "$("$W" update S1 --set dep)$("$W" run --set dep -- sh -c 'echo $S1')" "global/dep, which asks every time.1"
+printf 'new\n' | "$W" set S1 --set dep --global >/dev/null
+ok "with one value" "$("$W" get S1 --set aws)" "new"
+ok "rm from one of two sets says how" "$("$W" rm S1 --set dep --global 2>&1 || true)" "ward update S1 --rm-set dep"
+ok "out of a set" "$("$W" update S1 --rm-set dep)$(code "$W" get S1 --set dep)" "Now in: awsexit 3"
+ok "sets need a name" "$(code "$W" update --rm-set aws)$(code "$W" update S1 --set a --rm-set b)" "exit 2exit 2"
+ok "mv to another space" "$("$W" mv S1 --to other)$("$W" get S1 --space other --set aws)" "Moved to other/aws, which asks every time.new"
+ok "mv a whole set" "$("$W" mv --set aws --global --to third)$("$W" get S2 --space third --set aws)" "Moved to third/aws, which asks every time.2"
+ok "mv needs to know where" "$(code "$W" mv S1)" "exit 2"
+"$W" rm S1 --space other >/dev/null; "$W" rm S2 --space third >/dev/null
+ok "mv a key" "$("$W" mv two --to other)$("$W" mv two --space other --to global)$("$W" pub two --global)" "ssh-rsa"
 ok "rename a key" "$("$W" rename two second)$("$W" pub second)" "Renamed global/two to second.ssh-rsa"
 ok "its prompt says so" "$(tail -1 "$T/prompts")" "RENAME the SSH key global/two to second"
 ok "ssh lists the new name" "$(ssh-add -l)" "second (RSA)"
