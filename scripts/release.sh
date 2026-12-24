@@ -6,6 +6,8 @@
 #
 # Notarizing takes an App Store Connect key, as ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8_BASE64 (the .p8
 # file in base64). It comes from Ward: --space and --set say where it is (set app-store, unless told).
+# Publishing first runs a check of your own on the commit, such as a build on another machine. It gets the
+# commit's id, and a failure stops the release:  git config ward.releaseCheck /path/to/command
 #   --skip-notarize    with build: to try the rest. Such a build cannot be published
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -77,10 +79,15 @@ grep -q "$(shasum -a 256 "$zip" | cut -d' ' -f1)" "$cask" || die "$zip is not th
 xcrun stapler validate -q "$app" >/dev/null || die "it is not notarized"
 [ "$(info WardCommit)" = "$(git rev-parse --short HEAD)" ] || die "it was built from $(info WardCommit), and this is another commit"
 
+check=$(git config --get --type=path ward.releaseCheck) || die "no check is set. See the top of this script"
+
 # Each step can be done again, for when a later one fails.
+git push "$remote" HEAD:main
+echo "Checking…"
+"$check" "$(git rev-parse HEAD)" || die "the check failed, so nothing was tagged or published"
 git rev-parse -q --verify "refs/tags/v$version" >/dev/null || git tag -a "v$version" -m "Ward $version"
 [ "$(git rev-parse "v$version^{commit}")" = "$(git rev-parse HEAD)" ] || die "v$version is another commit"
-git push "$remote" HEAD:main "v$version"
+git push "$remote" "v$version"
 gh release view "v$version" --repo "$repo" >/dev/null 2>&1 || gh release create "v$version" "$zip" --repo "$repo" --verify-tag --title "Ward $version" --generate-notes
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 curl -fsSL "$github/$repo/releases/download/v$version/Ward-$version.zip" -o "$work/ward.zip" || die "it cannot be downloaded from $github/$repo"
