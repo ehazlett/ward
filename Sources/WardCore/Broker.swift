@@ -399,19 +399,24 @@ public final class Broker {
         w.told = true
         guard Push.isOn(home), !waiting.contains(where: { $0 !== w && $0.told && !$0.settled }) else { return }
         let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil }
-        let until = Date(timeIntervalSinceNow: left), id = w.info.id
+        let until = Date(timeIntervalSinceNow: left), info = w.info
         for device in phones {
             let to = pushTo[device.id]!
             pushing.async {
-                guard let problem = self.tell(device, at: to, id: id, until: until) else { return }
+                guard let problem = self.tell(device, at: to, info, until: until) else { return }
                 self.lock.withLock { self.note("not told", Caller(pid: 0, command: "push"), "\(device.name): \(problem)") }
             }
         }
     }
 
     /// Sends one, and gives back what went wrong.
-    private func tell(_ device: Device, at to: Push.Phone, id: String, until: Date, test: Bool = false) -> String? {
-        do { try push(to, test ? .test : .waiting, id, until); return nil }
+    private func tell(_ device: Device, at to: Push.Phone, _ what: Pending?, until: Date) -> String? {
+        do {
+            // One that cannot be sealed is still said to wait.
+            let sealed = what.flatMap { try? Push.Notice($0).sealed(for: to) }
+            try push(to, what == nil ? .test : .waiting, what?.id ?? "test", until, sealed)
+            return nil
+        }
         catch is Push.Gone {
             lock.withLock { if pushTo[device.id] == to { try? keepPush(nil, for: device) } }
             return "Apple does not know it any more. Open the app there again."
@@ -431,7 +436,7 @@ public final class Broker {
     func testPush() throws -> [String: String] {
         guard Push.isOn(home) else { throw WardError("Notifications are off on this Mac. Run: ward push on") }
         let phones = lock.withLock { ring.present.compactMap { d in d.kind == .phone ? pushTo[d.id].map { (d, $0) } : nil } }
-        return Dictionary(phones.map { ($0.name, tell($0, at: $1, id: "test", until: Date(timeIntervalSinceNow: 60), test: true) ?? "") }) { $1 }
+        return Dictionary(phones.map { ($0.name, tell($0, at: $1, nil, until: Date(timeIntervalSinceNow: 60)) ?? "") }) { $1 }
     }
 
     // MARK: phones
@@ -456,7 +461,7 @@ public final class Broker {
         case .push:
             var to: Push.Phone?
             if let token = ask.token {
-                to = Push.Phone(token: token, app: ask.app ?? "", sandbox: ask.sandbox ?? false, tag: ask.tag)
+                to = Push.Phone(token: token, app: ask.app ?? "", sandbox: ask.sandbox ?? false, tag: ask.tag, notices: ask.notices)
                 guard to != nil else { throw WardError("That is not where Apple finds an app.") }
             }
             try lock.withLock { try keepPush(to, for: device) }

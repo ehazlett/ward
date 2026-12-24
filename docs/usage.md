@@ -124,6 +124,7 @@ each; see `Sources/WardCore/Phone.swift` for the format.
 
 If you turn on notifications in the app, Ward sends one when a request has waited 10 seconds. They go through a
 relay at `push.nytra.io`, because Apple only accepts them from the app's developer. The relay sees your phone's
-push token, a random ID for your Mac and the time. It doesn't see what the request is and can't approve it. Ward
+push token, a random ID for your Mac and the time. The notification says who asks and for what, sealed so that
+only your phone can read it. The relay can't, and can't approve it either. Ward
 doesn't contact it unless you turn notifications on. Use `ward push off` to disable them on a Mac, or
 `ward push on --relay URL` to use your own relay.

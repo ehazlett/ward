@@ -32,6 +32,8 @@ public enum Phone {
         public var app: String?
         public var sandbox: Bool?
         public var tag: String?
+        /// For push: the key to seal what waits for, P-256, X9.63. Without one, only that something does is said.
+        public var notices: Data?
         public init(_ kind: Kind) { self.kind = kind }
     }
 

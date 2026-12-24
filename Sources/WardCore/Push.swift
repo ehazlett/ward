@@ -1,10 +1,11 @@
+import CryptoKit
 import Foundation
 
 /// Tells paired phones that something waits, through Chime: a relay that has the app's push key,
 /// so that nobody needs one of their own. It has to work while everything is locked.
 ///
 /// The relay is given where Apple finds the app and the app's own name for this Mac, and which of
-/// two fixed notifications to show. It is never told what waits.
+/// two fixed notifications to show. What waits goes with it sealed, for that phone alone to open.
 struct Push {
     static let relay = "https://push.nytra.io"
 
@@ -21,11 +22,35 @@ struct Push {
         var sandbox: Bool
         /// The app's own name for this Mac, given back to it.
         var tag: String?
+        /// The key what waits is sealed for: P-256, X9.63. Not the one that unlocks, as the phone
+        /// opens this without its owner's face. Older apps have none, and are told only that something waits.
+        var notices: Data?
 
-        init?(token: Data, app: String, sandbox: Bool, tag: String?) {
+        init?(token: Data, app: String, sandbox: Bool, tag: String?, notices: Data? = nil) {
             guard (16...200).contains(token.count), app.range(of: "^[A-Za-z0-9.-]{1,155}$", options: .regularExpression) != nil,
-                  tag.map({ $0.count <= 100 }) ?? true else { return nil }
-            (self.token, self.app, self.sandbox, self.tag) = (token.map { String(format: "%02x", $0) }.joined(), app, sandbox, tag)
+                  tag.map({ $0.count <= 100 }) ?? true,
+                  notices.map({ (try? P256.KeyAgreement.PublicKey(x963Representation: $0)) != nil }) ?? true else { return nil }
+            (self.token, self.app, self.sandbox, self.tag, self.notices) = (token.map { String(format: "%02x", $0) }.joined(), app, sandbox, tag, notices)
+        }
+    }
+
+    /// What the phone shows of a request.
+    struct Notice: Codable, Equatable {
+        /// "Claude in strata"
+        var who: String
+        /// `sign in with "work"`
+        var purpose: String
+
+        init(_ p: Pending) { (who, purpose) = (plain(p.caller.who, max: 80), plain(p.purpose)) }
+
+        /// Sealed for a phone (HPKE): the encapsulated key, 65 bytes, then the rest. Nil when it has no key.
+        func sealed(for phone: Phone) throws -> Data? {
+            guard let key = phone.notices else { return nil }
+            var text = try JSONEncoder.stable.encode(self)
+            // Its length would tell some requests apart.
+            text.append(Data(repeating: UInt8(ascii: " "), count: 256 - text.count % 256))
+            var s = try HPKE.Sender(recipientKey: P256.KeyAgreement.PublicKey(x963Representation: key), ciphersuite: Crypto.suite, info: Data("ward/v1/notice/\(phone.tag ?? "")".utf8))
+            return s.encapsulatedKey + (try s.seal(text))
         }
     }
 
@@ -33,7 +58,7 @@ struct Push {
     struct Gone: Error {}
 
     /// How one is sent; tests have their own.
-    typealias Send = (_ to: Phone, _ kind: Kind, _ id: String, _ until: Date) throws -> Void
+    typealias Send = (_ to: Phone, _ kind: Kind, _ id: String, _ until: Date, _ sealed: Data?) throws -> Void
     enum Kind: String { case waiting = "ward.waiting", test = "ward.test" }
 
     // MARK: files
@@ -58,9 +83,9 @@ struct Push {
     struct Relay {
         let home: Home
 
-        static func body(_ phone: Phone, _ kind: Kind, _ id: String, seconds: Int) throws -> Data {
-            struct Body: Encodable { var app, kind, token: String, sandbox: Bool, tag: String?, id: String, seconds: Int }
-            return try JSONEncoder.stable.encode(Body(app: phone.app, kind: kind.rawValue, token: phone.token, sandbox: phone.sandbox, tag: phone.tag, id: id, seconds: seconds))
+        static func body(_ phone: Phone, _ kind: Kind, _ id: String, seconds: Int, sealed: Data? = nil) throws -> Data {
+            struct Body: Encodable { var app, kind, token: String, sandbox: Bool, tag: String?, id: String, seconds: Int, sealed: Data? }
+            return try JSONEncoder.stable.encode(Body(app: phone.app, kind: kind.rawValue, token: phone.token, sandbox: phone.sandbox, tag: phone.tag, id: id, seconds: seconds, sealed: sealed))
         }
 
         private var url: String {
@@ -72,12 +97,12 @@ struct Push {
             #endif
         }
 
-        func send(_ phone: Phone, _ kind: Kind, _ id: String, _ until: Date) throws {
+        func send(_ phone: Phone, _ kind: Kind, _ id: String, _ until: Date, _ sealed: Data?) throws {
             guard let to = URL(string: url + "/v1/notify") else { throw WardError("\(plain(url)) is not a relay's address.") }
             for attempt in 1... {
                 var q = URLRequest(url: to, timeoutInterval: 12)
                 q.httpMethod = "POST"
-                q.httpBody = try Self.body(phone, kind, id, seconds: max(1, Int(until.timeIntervalSinceNow)))
+                q.httpBody = try Self.body(phone, kind, id, seconds: max(1, Int(until.timeIntervalSinceNow)), sealed: sealed)
                 q.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 let (status, error, message) = Self.post(q)
                 switch (status, error) {

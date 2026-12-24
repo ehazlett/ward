@@ -701,7 +701,7 @@ final class WardTests: XCTestCase {
         (o.hold, o.tell, o.retry) = (4, 60, 0.3)
         let sentLock = NSLock()
         var sent = 0
-        let b = try Broker(home: home, approver: approver, options: o, push: { _, _, _, _ in sentLock.withLock { sent += 1 } })
+        let b = try Broker(home: home, approver: approver, options: o, push: { _, _, _, _, _ in sentLock.withLock { sent += 1 } })
         func locked() { approver.answer = { throw Unavailable("Touch ID: User interaction required.") } }
         func ask() throws { _ = try b.unlock(nil, seconds: nil, for: self.strata) }
         func kind(_ e: Error) -> WardError.Kind? { (e as? WardError)?.kind }
@@ -750,14 +750,14 @@ final class WardTests: XCTestCase {
         var o = Broker.Options()
         (o.hold, o.prompts, o.tell) = (4, false, 0.3)
         let sentLock = NSLock()
-        var sent: [(to: Push.Phone, kind: Push.Kind)] = [], gone = false
-        func all() -> [(to: Push.Phone, kind: Push.Kind)] { sentLock.withLock { sent } }
-        let b = try Broker(home: home, approver: approver, options: o, push: { to, kind, _, until in
+        var sent: [(to: Push.Phone, kind: Push.Kind, sealed: Data?)] = [], gone = false
+        func all() -> [(to: Push.Phone, kind: Push.Kind, sealed: Data?)] { sentLock.withLock { sent } }
+        let b = try Broker(home: home, approver: approver, options: o, push: { to, kind, _, until, sealed in
             XCTAssertLessThan(until.timeIntervalSinceNow, 4)
-            try sentLock.withLock { sent.append((to, kind)); if gone { throw Push.Gone() } }
+            try sentLock.withLock { sent.append((to, kind, sealed)); if gone { throw Push.Gone() } }
         })
-        let phone = FakePhone(), token = Data(repeating: 0xAB, count: 32)
-        func want(_ p: FakePhone, _ t: Data?) throws { _ = try p.ask(b, .push) { ($0.token, $0.app, $0.sandbox, $0.tag) = (t, "io.example.app", true, "mac-1") } }
+        let phone = FakePhone(), token = Data(repeating: 0xAB, count: 32), notices = P256.KeyAgreement.PrivateKey()
+        func want(_ p: FakePhone, _ t: Data?) throws { _ = try p.ask(b, .push) { ($0.token, $0.app, $0.sandbox, $0.tag, $0.notices) = (t, "io.example.app", true, "mac-1", notices.publicKey.x963Representation) } }
         XCTAssertThrowsError(try want(phone, token), "only a paired one")
         try Ward.setPush(home, on: false)
         XCTAssertEqual(try phone.ask(b, .watch).state!.push, false)
@@ -781,19 +781,24 @@ final class WardTests: XCTestCase {
         XCTAssertThrowsError(try second())
         XCTAssertEqual(all().count, 0)
 
-        // Two that wait are said once, without what they are.
+        // Two that wait are said once, with the first of them sealed for the phone.
         let one = waiting(on: b) { try b.unlock(nil, seconds: nil, for: self.strata) }
         let two = DispatchQueue(label: "two")
         two.async { _ = try? b.unlock(nil, seconds: nil, for: self.sylo) }
         Thread.sleep(forTimeInterval: 2.5)
         XCTAssertEqual(all().count, 1)
-        XCTAssertEqual(all().first?.to, Push.Phone(token: token, app: "io.example.app", sandbox: true, tag: "mac-1"))
+        XCTAssertEqual(all().first?.to, Push.Phone(token: token, app: "io.example.app", sandbox: true, tag: "mac-1", notices: notices.publicKey.x963Representation))
+        let sealed = try XCTUnwrap(all().first?.sealed)
+        var open = try HPKE.Recipient(privateKey: notices, ciphersuite: Crypto.suite, info: Data("ward/v1/notice/mac-1".utf8), encapsulatedKey: sealed.prefix(65))
+        let text = try open.open(sealed.dropFirst(65))
+        XCTAssertEqual(text.count, 256)
+        XCTAssertEqual(try JSONDecoder.stable.decode(Push.Notice.self, from: text).who, "Claude in strata")
         XCTAssertEqual(all().first?.kind, .waiting)
         XCTAssertThrowsError(try one())
         two.sync {}
 
         // It is kept over a restart, until Apple says the app is gone.
-        let again = try Broker(home: home, approver: approver, options: o, push: { _, _, _, _ in throw Push.Gone() })
+        let again = try Broker(home: home, approver: approver, options: o, push: { _, _, _, _, _ in throw Push.Gone() })
         XCTAssertEqual(try again.testPush().count, 1)
         XCTAssertEqual(try again.testPush(), [:])
         gone = false
@@ -807,6 +812,7 @@ final class WardTests: XCTestCase {
         let phone = Push.Phone(token: Data(repeating: 0xAB, count: 32), app: "io.example.app", sandbox: true, tag: "mac-1")!
         let body = try JSONSerialization.jsonObject(with: Push.Relay.body(phone, .waiting, "req", seconds: 90)) as! NSDictionary
         XCTAssertEqual(body, ["app": "io.example.app", "kind": "ward.waiting", "token": String(repeating: "ab", count: 32), "sandbox": true, "tag": "mac-1", "id": "req", "seconds": 90])
+        XCTAssertNil(Push.Phone(token: Data(repeating: 1, count: 32), app: "a.b", sandbox: true, tag: nil, notices: Data([4])))
         XCTAssertNil(Push.settings(home).relay)
         for bad in ["http://a.b", "https://", "a.b", "https://u:p@a.b", "https://a.b?x"] { XCTAssertThrowsError(try Ward.setPush(home, on: true, relay: bad), bad) }
         try Ward.setPush(home, on: true, relay: "https://push.example.com/")
