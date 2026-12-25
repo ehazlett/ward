@@ -66,6 +66,10 @@ ok "get, of none" "$(code "$W" get NOPE --global)" "exit 3"
 ok "none of those asked" "$(asked)" "$before"
 ok "get with an unlock adds nothing" "$("$W" get PLAIN --use-unlock --global | xxd -p)" "$(printf 'a b' | xxd -p)"
 "$W" get TOKEN --use-unlock >/dev/null; ok "and asks once" "$(( $(asked) - before ))" 1
+# As swamp runs it: under a program of that name, which no agent started. Its parent is gone by then.
+named() { "$W" lock >/dev/null; rm -f "$T/named"; ( (exec -a "$1" bash -c 'sleep 0.5; "$0" get TOKEN --use-unlock --global --as "Nightly build" >/dev/null; echo "$?" > "$1"' "$W" "$T/named") & ); for _ in $(seq 100); do [ -s "$T/named" ] && break; sleep 0.1; done; tail -1 "$T/prompts"; "$W" log 3; }
+ok "an automation says what it is for" "$(named swamp)" "Nightly build"
+ok "another program can't" "$(named other | grep -c "Nightly build" || true)" 0
 ok "a whole set at once" "$("$W" get --use-unlock --global --json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin).items()))')" "[('PLAIN', 'a b'), ('TOKEN', 'hunter2')]"
 ok "ls --json has what programs use" "$("$W" ls --json | python3 -c 'import json,sys; print([sorted(i) for i in json.load(sys.stdin) if i["kind"]=="env"][0])')" "['always', 'kind', 'name', 'space', 'updated', 'variables']"
 ok "options may come first" "$(code "$W" --space nowhere get TOKEN)" "exit 3"

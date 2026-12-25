@@ -12,14 +12,26 @@ public struct Caller: Codable, Equatable {
     /// The automation it runs under, if one: "swamp". Like the rest, a label and no proof: another
     /// program can go by its name.
     public var through: String?
+    /// What the automation says this is for: "Rein TestFlight". Its word alone, so only `named` sets it.
+    public var label: String?
     /// Its Herdr terminal and space.
     public var terminal: String?
     public var space: String?
     /// The names its space may have in Ward, best first: a worktree's space also goes by its repository.
     var candidates: [String] = []
 
+    /// The same, going by what an automation says it is for. An agent keeps its own name, whatever it
+    /// says, as the person has to see that it is one that asks.
+    func named(_ label: String?) -> Caller {
+        guard through != nil, agent == nil, let label = label.map({ plain($0, max: 60).trimmingCharacters(in: .whitespaces) })?.nonEmpty else { return self }
+        var c = self
+        c.label = label
+        return c
+    }
+
     /// "Claude in strata", for prompts and the log.
     public var who: String {
+        if let label { return label }
         let name = [agent, through].compactMap { $0 }.joined(separator: " through ").nonEmpty
             ?? command.split(separator: " ").first.map { ($0 as NSString).lastPathComponent } ?? "A program"
         return space.map { "\(name) in \($0)" } ?? name

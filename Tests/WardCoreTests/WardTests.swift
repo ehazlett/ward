@@ -227,6 +227,19 @@ final class WardTests: XCTestCase {
         XCTAssertEqual(Caller(pid: 0, command: "/x/ward get A").who, "ward")
     }
 
+    func testAnAutomationSaysWhatItIsFor() throws {
+        let swamp = Caller(pid: 0, command: "/x/ward get A", through: "swamp")
+        XCTAssertEqual(swamp.named("Rein TestFlight").who, "Rein TestFlight")
+        XCTAssertEqual(swamp.named(nil).who, "swamp")
+        XCTAssertEqual(swamp.named(" \n").who, "swamp")
+        XCTAssertFalse(swamp.named("a\nb\u{202E}c").who.contains("\n"))
+        XCTAssertLessThanOrEqual(swamp.named(String(repeating: "x", count: 500)).who.count, 61)
+        // An agent, or any other program, can't go by a name it picks.
+        var agent = swamp; agent.agent = "Claude"
+        XCTAssertEqual(agent.named("Rein TestFlight").who, "Claude through swamp")
+        XCTAssertEqual(outside.named("Rein TestFlight").who, "zsh")
+    }
+
     func testAnUnlockEnds() throws {
         let b = try broker(unlock: 1)
         try set(b, ["A": "1"], "global")

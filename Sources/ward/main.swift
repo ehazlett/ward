@@ -57,6 +57,7 @@ Options:
   --set NAME             Use a named set of variables, such as prod
   --always               Ask for Touch ID on every use (with add, set and update)
   --use-unlock           Skip the prompt while unlocked, and print no newline (with get)
+  --as TEXT              Say what an automation such as swamp asks for (with get)
   --json                 Print JSON (with ls, get and status)
 
 Exit codes for get and ls:
@@ -80,7 +81,7 @@ struct Arguments {
         while let a = rest.popFirst() {
             if a == "--" { command = Array(rest); break }
             switch a {
-            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay":
+            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay", "--as":
                 guard let v = rest.popFirst() else { fail("\(a) needs a value.", 2) }
                 options[a] = v
             case "-h": flags.insert("--help")
@@ -324,7 +325,7 @@ func main() throws {
         print("Set \(values.keys.sorted().joined(separator: ", ")) in \(i.space)\(i.name == "default" ? "" : ", set \(i.name)")")
     case "get":
         let name = args.words.count > 1 ? args.words[1] : nil
-        let quiet = args.flags.contains("--use-unlock"), values = try ask(.show) { $0.name = name; $0.useUnlock = quiet }.values!
+        let quiet = args.flags.contains("--use-unlock"), values = try ask(.show) { $0.name = name; $0.useUnlock = quiet; $0.label = args.options["--as"] }.values!
         if args.flags.contains("--json") { try printJSON(values) }
         else if let name, quiet { FileHandle.standardOutput.write(Data(values[name]!.utf8)) }
         else if let name { print(values[name]!) } else { for (k, v) in values.sorted(by: { $0.key < $1.key }) { print("\(k)=\(v)") } }

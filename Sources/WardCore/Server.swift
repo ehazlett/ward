@@ -153,6 +153,8 @@ public struct Request: Codable {
     public var values: [String: String]?
     /// For show: whether an unlock is enough, as it is for `variables`.
     public var useUnlock: Bool?
+    /// For show: what an automation says it is for.
+    public var label: String?
     /// For removeMac: whether it keeps its keys.
     public var keep: Bool?
     public var phone: Phone.Ask?
@@ -200,7 +202,7 @@ enum Control {
                 // Herdr watches all the time, so that is not worth finding out who it is.
                 if q.verb == .watch { reply.watched = broker.watch(since: q.since, seconds: q.seconds ?? 0, for: link.peer) }
                 else if q.verb == .phone, let ask = q.phone { reply.phone = try broker.answer(ask, pid: link.peer) }
-                else { reply = try answer(q, broker, Caller.of(pid: link.peer)) }
+                else { reply = try answer(q, broker, Caller.of(pid: link.peer).named(q.label)) }
             }
             catch let e as WardError { (reply.error, reply.kind) = (e.message, e.kind) }
             catch { reply.error = "Ward could not do that: \(error.localizedDescription)" }

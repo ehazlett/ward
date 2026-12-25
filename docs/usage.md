@@ -104,6 +104,8 @@ ward ls --json                                       # list everything, without 
 
 Pass the space and set explicitly so your script works the same from any terminal.
 
+- `--as TEXT` names what an automation asks for, such as `--as "Nightly build"`. Prompts, notifications and the log
+  then show that in place of "swamp". Ward ignores it from other programs, and when a coding agent is behind it.
 - `get` asks for Touch ID on every call unless you add `--use-unlock`. That also drops the trailing newline.
 - Sets marked `--always` and spaces you aren't in ask on every call regardless. Read the whole set with `--json`
   to be asked once.
