@@ -19,6 +19,9 @@ public enum Phone {
         public var since: Int?
         /// For watch, how long to wait; for offer, how long to unlock for.
         public var seconds: Double?
+        /// For watch: seconds since the person last touched the phone or typed there. The one used
+        /// last is told first of what waits. Older apps leave it out, and never count as in use.
+        public var idle: Double?
         /// The waiting request meant, for offer and deny.
         public var request: String?
         /// The spaces' names, for offer and lock; all of them when nil.

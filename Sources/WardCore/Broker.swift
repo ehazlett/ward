@@ -30,6 +30,12 @@ public final class Broker {
         public var prompts = true
         /// How long a request waits before paired phones are told of it. At once when Touch ID can't ask.
         public var tell: Double = 30
+        /// How long it waits before the phone in use is told, which shows it already, and how long
+        /// after that before the others are.
+        public var tellActive: Double = 5
+        public var tellOthers: Double = 8
+        /// How long after its last touch or key a phone still counts as in use.
+        public var active: Double = 120
         /// How soon Touch ID is tried again after it could not ask.
         public var retry: Double = 5
         public init() {}
@@ -47,8 +53,14 @@ public final class Broker {
         var here: String?
         /// Why this Mac could not ask, while a phone still may, and when it tries again.
         var stuck: (why: String, retry: Double)?
-        /// Phones were told of it.
+        /// All phones were told of it, or were left to another request that they were told of.
         var told = false
+        /// The phone in use, and since when the request shows there.
+        var active: (id: String, since: Double)?
+        /// The phone in use had its turn, at this time. The others' comes after it.
+        var toldActive: Double?
+        /// The phones it was sent to, by their device's id.
+        var sentTo: Set<String> = []
         var settled: Bool { keys != nil || failure != nil }
     }
 
@@ -83,6 +95,9 @@ public final class Broker {
     /// Where phones are told that something waits, by their device's id.
     private var pushTo: [String: Push.Phone]
     private let push: Push.Send
+    /// When each phone was last touched, and whether its app is in front: it watches only then.
+    private var seen: [String: Seen] = [:]
+    private struct Seen { var input = -Double.infinity, watches = 0, watched = -Double.infinity }
     private let pushing = DispatchQueue(label: "ward.push", attributes: .concurrent)
     /// One change to the keyring at a time.
     private let writing = NSLock()
@@ -193,8 +208,8 @@ public final class Broker {
             }
             if caller.pid > 0, kill(caller.pid, 0) != 0, errno == ESRCH { mine.failure = WardError("What asked is gone."); break }
             if options.prompts, !mine.chosen, !isWatched { mine.chosen = true; lock.broadcast() } // Herdr went away.
-            if !mine.told, here == nil, mine.stuck != nil || options.hold - left >= options.tell { tellPhones(mine, left: left) }
-            lock.wait(until: Date(timeIntervalSinceNow: min(left, 1)))
+            let due = here == nil ? tellInTurn(mine, left: left) : nil
+            lock.wait(until: Date(timeIntervalSinceNow: max(0.01, min(left, 1, due.map { $0 - uptime() } ?? 1))))
         }
         waiting.removeAll { $0 === mine }
         changed()
@@ -286,12 +301,19 @@ public final class Broker {
     /// What waits and what is open, as soon as that differs from `since`, or after `seconds`. While
     /// something watches (and for a moment between two calls) requests are left for it to show. A
     /// phone does not count: it may be in a pocket, so Touch ID still asks.
-    func watch(since: Int?, seconds: Double, for pid: Int32, isPhone: Bool = false) -> Reply.Watched {
+    /// `phone` is its device's id, if it is paired, and `idle` how long ago it was last touched.
+    func watch(since: Int?, seconds: Double, for pid: Int32, isPhone: Bool = false, phone: String? = nil, idle: Double? = nil) -> Reply.Watched {
         lock.lock()
         if !isPhone { watchers += 1 }
+        if let phone {
+            if let idle, idle >= 0 { seen[phone, default: Seen()].input = max(seen[phone]?.input ?? -.infinity, uptime() - idle) }
+            seen[phone, default: Seen()].watches += 1
+            lock.broadcast() // What waits may be shown there now.
+        }
         let deadline = uptime() + min(max(seconds, 0), 60)
         while version == since, uptime() < deadline, pid <= 0 || kill(pid, 0) == 0 { lock.wait(until: Date(timeIntervalSinceNow: 0.5)) }
         if !isPhone { watchers -= 1; watched = uptime() }
+        if let phone { seen[phone]?.watches -= 1; seen[phone]?.watched = uptime() }
         let at = version
         lock.unlock()
         return .init(version: at, pending: pending, unlocked: unlocked, spaces: spaces.map(\.name))
@@ -402,12 +424,45 @@ public final class Broker {
 
     // MARK: telling phones
 
-    /// Says on the phones that something waits. Another that waits by then is seen there as well, so
-    /// it is not said twice. With `lock` held.
-    private func tellPhones(_ w: Waiting, left: Double) {
-        w.told = true
-        guard Push.isOn(home), !waiting.contains(where: { $0 !== w && $0.told && !$0.settled }) else { return }
-        let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil }
+    /// The phone the person uses now: its app is in front, and it was touched last, not long ago.
+    private var activePhone: String? {
+        let now = uptime()
+        return seen.filter { id, s in
+            (s.watches > 0 || now - s.watched < 3) && now - s.input < options.active && ring.present.contains { $0.id == id }
+        }.max { $0.value.input < $1.value.input }?.key
+    }
+
+    /// Tells the phone in use first, as the person may be about to answer there, and the others
+    /// later. With none in use, all of them at once. Gives back when to look again, if there is more
+    /// to do. With `lock` held.
+    private func tellInTurn(_ w: Waiting, left: Double) -> Double? {
+        guard !w.told else { return nil }
+        let now = uptime()
+        if let at = w.toldActive {
+            if now < at + options.tellOthers { return at + options.tellOthers }
+            tellPhones(w, left: left)
+            return nil
+        }
+        // One that is left before its turn keeps it: the person was there a moment ago.
+        if let id = activePhone { w.active = (id, w.active?.since ?? now) }
+        if let active = w.active {
+            if now < active.since + options.tellActive { return active.since + options.tellActive }
+            w.toldActive = now
+            tellPhones(w, left: left, only: active.id)
+            return now + options.tellOthers
+        }
+        let asked = w.deadline - options.hold
+        if w.stuck != nil || now >= asked + options.tell { tellPhones(w, left: left); return nil }
+        return asked + options.tell
+    }
+
+    /// Says on the phones that something waits, or on `only` one of them. Another that waits by then
+    /// is seen there as well, so it is not said twice. With `lock` held.
+    private func tellPhones(_ w: Waiting, left: Double, only: String? = nil) {
+        if only == nil { w.told = true }
+        guard Push.isOn(home), !waiting.contains(where: { $0 !== w && !$0.settled && ($0.told || only.map($0.sentTo.contains) == true) }) else { return }
+        let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil && !w.sentTo.contains($0.id) && (only == nil || only == $0.id) }
+        w.sentTo.formUnion(phones.map(\.id))
         // Those that came together get here in any order: it is the first of them that is told of.
         let first = waiting.first { !$0.settled && $0.here == nil } ?? w
         let until = Date(timeIntervalSinceNow: first === w ? left : first.deadline - uptime()), info = first.info
@@ -415,7 +470,11 @@ public final class Broker {
             let to = pushTo[device.id]!
             pushing.async {
                 guard let problem = self.tell(device, at: to, info, until: until) else { return }
-                self.lock.withLock { self.note("not told", Caller(pid: 0, command: "push"), "\(device.name): \(problem)") }
+                self.lock.withLock {
+                    self.note("not told", Caller(pid: 0, command: "push"), "\(device.name): \(problem)")
+                    // The others need not wait for one that could not be told.
+                    if only != nil { w.toldActive = -.infinity; self.lock.broadcast() }
+                }
             }
         }
     }
@@ -455,7 +514,7 @@ public final class Broker {
     func answer(_ ask: Phone.Ask, pid: Int32) throws -> Phone.Answer {
         var a = Phone.Answer()
         if ask.kind == .watch {
-            let w = watch(since: ask.since, seconds: ask.seconds ?? 0, for: pid, isPhone: true)
+            let w = watch(since: ask.since, seconds: ask.seconds ?? 0, for: pid, isPhone: true, phone: phone(ask.key)?.id, idle: ask.idle)
             let mine = lock.withLock { waiting.filter { !$0.settled && $0.here == nil }.map(\.info) }
             a.state = .init(version: w.version, paired: phone(ask.key) != nil, pending: mine, unlocked: w.unlocked, spaces: w.spaces, push: Push.isOn(home))
             return a

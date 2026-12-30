@@ -996,6 +996,87 @@ final class WardTests: XCTestCase {
         XCTAssertThrowsError(try b.testPush())
     }
 
+    func testThePhoneInUseIsToldFirst() throws {
+        var o = Broker.Options()
+        (o.hold, o.prompts, o.tell, o.tellActive, o.tellOthers, o.active) = (12, false, 60, 1, 2, 30)
+        let sentLock = NSLock(), start = Date()
+        var sent: [(to: UInt8, at: Double)] = [], failing: UInt8?
+        func told() -> [UInt8] { sentLock.withLock { sent.map(\.to) } }
+        let b = try Broker(home: home, approver: approver, options: o, push: { to, _, _, _, _ in
+            let id = UInt8(to.token.prefix(2), radix: 16)!
+            try sentLock.withLock { sent.append((id, Date().timeIntervalSince(start))); if failing == id { throw WardError("no") } }
+        })
+        let pad = FakePhone(), phone = FakePhone()
+        for (p, name, id) in [(pad, "iPad", 1), (phone, "iPhone", 2)] as [(FakePhone, String, UInt8)] {
+            let pairing = waiting(on: b) { try p.pair(b, name: name) }
+            try b.approve(b.pending[0].id)
+            try pairing()
+            _ = try p.ask(b, .push) { ($0.token, $0.app, $0.sandbox) = (Data(repeating: id, count: 32), "io.example.app", true) }
+        }
+        func touch(_ p: FakePhone, idle: Double = 0) throws { _ = try p.ask(b, .watch) { $0.idle = idle } }
+        /// Runs `check` while a request waits, then refuses it.
+        func request(_ check: () throws -> Void) throws {
+            b.lockNow(nil, for: outside)
+            sentLock.withLock { sent = [] }
+            let answer = waiting(on: b) { try b.unlock(nil, seconds: nil, for: self.strata) }
+            try check()
+            for p in b.pending { try b.deny(p.id) }
+            XCTAssertThrowsError(try answer())
+        }
+        func pause(_ s: Double) { Thread.sleep(forTimeInterval: s) }
+
+        // The one touched last is first, and the other comes after it, once.
+        try touch(phone, idle: 10)
+        try touch(pad)
+        try request {
+            pause(0.5); XCTAssertEqual(told(), [])
+            pause(1.2); XCTAssertEqual(told(), [1])
+            pause(2); XCTAssertEqual(told(), [1, 2])
+            pause(1); XCTAssertEqual(told(), [1, 2])
+            let at = sentLock.withLock { sent.map(\.at) }
+            XCTAssertEqual(at[1] - at[0], 2, accuracy: 0.5)
+        }
+        // Answered in between, the other hears nothing.
+        try touch(pad)
+        try request { pause(1.7); XCTAssertEqual(told(), [1]) }
+        pause(2.5)
+        XCTAssertEqual(told(), [1])
+        // Picked up while something waits, the other one is first.
+        try touch(pad)
+        try request { pause(0.4); try touch(phone); pause(1.3); XCTAssertEqual(told(), [2]) }
+        // One that can't be told keeps nobody waiting.
+        failing = 1
+        try touch(pad)
+        try request { pause(2); XCTAssertEqual(told(), [1, 2]) }
+        failing = nil
+        // Watching without a touch for long is not use, nor is a touch without watching.
+        pause(3.2)
+        try request { pause(1.7); XCTAssertEqual(told(), []) }
+        try touch(FakePhone()) // Not paired.
+        try request { pause(1.7); XCTAssertEqual(told(), []) }
+    }
+
+    func testAPhoneLeftAloneIsNotInUse() throws {
+        var o = Broker.Options()
+        (o.hold, o.prompts, o.tell, o.tellActive, o.tellOthers, o.active) = (6, false, 2, 0.3, 60, 30)
+        let sentLock = NSLock()
+        var sent = 0
+        let b = try Broker(home: home, approver: approver, options: o, push: { _, _, _, _, _ in sentLock.withLock { sent += 1 } })
+        let phone = FakePhone(), pairing = waiting(on: b) { try phone.pair(b) }
+        try b.approve(b.pending[0].id)
+        try pairing()
+        _ = try phone.ask(b, .push) { ($0.token, $0.app, $0.sandbox) = (Data(repeating: 1, count: 32), "io.example.app", true) }
+        b.lockNow(nil, for: outside)
+        _ = try phone.ask(b, .watch) { $0.idle = 31 }
+        let answer = waiting(on: b) { try b.unlock(nil, seconds: nil, for: self.strata) }
+        Thread.sleep(forTimeInterval: 1.2)
+        XCTAssertEqual(sentLock.withLock { sent }, 0)
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(sentLock.withLock { sent }, 1)
+        try b.deny(b.pending[0].id)
+        XCTAssertThrowsError(try answer())
+    }
+
     func testWhatTheRelayIsTold() throws {
         let phone = Push.Phone(token: Data(repeating: 0xAB, count: 32), app: "io.example.app", sandbox: true, tag: "mac-1")!
         let body = try JSONSerialization.jsonObject(with: Push.Relay.body(phone, .waiting, "req", seconds: 90)) as! NSDictionary
