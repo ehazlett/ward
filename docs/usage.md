@@ -152,7 +152,7 @@ each; see `Sources/WardCore/Phone.swift` for the format.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
 
 If you turn on notifications in the app, Ward sends one when a request has waited 30 seconds, or at once when Touch ID
-can't ask. If you are using the app on one device, that one is notified after 5 seconds instead, and your others 8
+can't ask. If you are using the app on one device, that one is notified after 5 seconds instead, and your others 20
 seconds later. A device is in use while the app is open there and you touched it or typed in the last 2 minutes.
 
 Notifications go through a

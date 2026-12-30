@@ -33,7 +33,7 @@ public final class Broker {
         /// How long it waits before the phone in use is told, which shows it already, and how long
         /// after that before the others are.
         public var tellActive: Double = 5
-        public var tellOthers: Double = 8
+        public var tellOthers: Double = 20
         /// How long after its last touch or key a phone still counts as in use.
         public var active: Double = 120
         /// How soon Touch ID is tried again after it could not ask.
