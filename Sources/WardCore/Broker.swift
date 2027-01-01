@@ -1169,8 +1169,11 @@ public final class Broker {
         for n in names where [nil, "59 minutes"].contains(where: { Self.reason(vm, reads: n, of: space.name, from, for: $0, through: "0123456789") == nil }) {
             throw WardError("The prompt for a read of \(n) would be too long to show. Give the VM a shorter name.")
         }
-        let how = always ? "asking each time" : "each for \(Self.duration(min(options.unlock, Self.longest))) per yes"
-        let purpose = "let VM \(vm) read UNTIL REVOKED, \(how), from \(plain(space.name, max: 80))/\(from): \(list)"
+        // A set can have some of them ask each time, or all.
+        let strict = names.filter { always || before.asks($0, in: from, space: space.id) }, lasting = names.filter { !strict.contains($0) }
+        let how = lasting.isEmpty ? "asking each time" : "each for \(Self.duration(min(options.unlock, Self.longest))) per yes"
+        let what = lasting.isEmpty || strict.isEmpty ? list : "\(lasting.joined(separator: ", ")); asking each time: \(strict.joined(separator: ", "))"
+        let purpose = "let VM \(vm) read UNTIL REVOKED, \(how), from \(plain(space.name, max: 80))/\(from): \(what)"
         guard let text = [40, 20].lazy.map({ "\(purpose) (asked by \(plain(caller.who, max: $0)))" }).first(where: { $0.count <= Self.longestReason }) else {
             throw WardError("That is too long to show in one prompt. \(fewer)")
         }

@@ -219,6 +219,13 @@ before=$(asked); ok "what is not allowed looks the same" "$(code vm get KEY)$(co
 ok "the socket knows no command" "$(printf '{"verb":"status"}\n' | nc -U "$WARD_HOME/guest/dev.sock")" '{"error":"bad request"}'
 "$W" guest allow dev TOKEN --global --always >/dev/null; before=$(asked)
 ok "always asks each time" "$(vm get TOKEN)$(vm get TOKEN)$(( $(asked) - before ))" "hunter2hunter22"
+printf '1\n2\n' | "$W" set LAX STRICT --set mixed --global >/dev/null; echo 3 | "$W" set OTHER --set strict --always --global >/dev/null
+"$W" update STRICT --from mixed --set strict --global >/dev/null
+ok "allow says that a set asks each time" "$("$W" guest allow dev OTHER --set strict --global)" "Each read asks you, as its set does."
+ok "and so does its prompt" "$(tail -1 "$T/prompts")" "PROMPT let VM dev read UNTIL REVOKED, asking each time, from global/strict: OTHER (asked by "
+ok "or which of them do" "$("$W" guest allow dev LAX STRICT --set mixed --global)" "Each read of STRICT asks you, as its set does. For the others, the first read of each does."
+ok "in its prompt too" "$(tail -1 "$T/prompts")" "each for 1 hour per yes, from global/mixed: LAX; asking each time: STRICT (asked by "
+"$W" guest revoke dev OTHER LAX STRICT >/dev/null; vm get TOKEN >/dev/null
 ok "the log has the VM" "$("$W" log 3)" "VM dev: global/default/TOKEN, through "
 python3 -c "print('LONG=' + 'é\"x' * (1 << 18), end='')" >"$T/long.env" # A MiB, in quotes that stay as they are.
 "$W" set --file "$T/long.env" --global >/dev/null; "$W" guest allow dev LONG --global >/dev/null

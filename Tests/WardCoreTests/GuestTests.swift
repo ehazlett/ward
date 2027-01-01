@@ -409,6 +409,26 @@ final class GuestTests: XCTestCase {
         approver.answer = {}
     }
 
+    /// A set that asks every time does so for a VM too, and so does one that a variable is in besides.
+    func testAllowingSaysWhatTheSetHasAskEachTime() throws {
+        let b = try broker()
+        try set(b, ["A": "1", "B": "2", "C": "3"], set: "shared"); try set(b, ["K": "4", "L": "5"], set: "strict", always: true)
+        _ = try b.shift(["B"], in: "shared", of: ["global"], .into("strict"), always: nil, for: outside); reset(b)
+        try allow(b, "dev", "K", "L", in: "strict")
+        try allow(b, "dev", "B", in: "shared")
+        try allow(b, "dev", "A", "B", "C", in: "shared")
+        try allow(b, "dev", "A", "B", in: "shared", always: true)
+        try allow(b, "dev", "A", "C", in: "shared")
+        XCTAssertEqual(approver.reasons, ["let VM dev read UNTIL REVOKED, asking each time, from global/strict: K, L (asked by zsh)",
+                                          "let VM dev read UNTIL REVOKED, asking each time, from global/shared: B (asked by zsh)",
+                                          "let VM dev read UNTIL REVOKED, each for 1 hour per yes, from global/shared: A, C; asking each time: B (asked by zsh)",
+                                          "let VM dev read UNTIL REVOKED, asking each time, from global/shared: A, B (asked by zsh)",
+                                          "let VM dev read UNTIL REVOKED, each for 1 hour per yes, from global/shared: A, C (asked by zsh)"])
+        // And it is as the prompt said.
+        try allow(b, "dev", "A", "B", "C", in: "shared"); reset(b)
+        for (n, v, times) in [("A", "1", 1), ("B", "2", 2), ("C", "3", 1)] { try asks(times) { for _ in 0..<2 { XCTAssertEqual(try get(n), value(v), n) } } }
+    }
+
     func testWhatCannotBeAllowedIsRefusedBeforeAsking() throws {
         let b = try broker(), long = (0..<3).map { "N\($0)" + String(repeating: "x", count: 25) }
         try set(b, ["A": "1", "B": "2"]); try set(b, ["D": "1"], set: "one"); try set(b, ["D": "2", "E": "3"], set: "two"); try set(b, ["S": "1"], "strata")

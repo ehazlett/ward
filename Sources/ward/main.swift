@@ -269,8 +269,13 @@ func main() throws {
         case "allow":
             guard let vm, !names.isEmpty else { fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN", 2) }
             let always = args.flags.contains("--always"), g = try ask(.allowGuest) { ($0.vm, $0.names, $0.always) = (vm, names, always) }.guests![0]
+            let strict = names.filter { n in g.permissions.contains { $0.name == n && $0.asks } }
+            let asks = always ? "Each read asks you."
+                : strict.isEmpty ? "The first read of each asks you."
+                : names.allSatisfy(strict.contains) ? "Each read asks you, as its set does."
+                : "Each read of \(strict.joined(separator: ", ")) asks you, as its set does. For the others, the first read of each does."
             print("""
-            VM \(vm) may read \(names.joined(separator: ", ")) until you revoke it. \(always ? "Each read asks you." : "The first read of each asks you.")
+            VM \(vm) may read \(names.joined(separator: ", ")) until you revoke it. \(asks)
             Its socket is \(g.socket)
             Bring that into the VM as /run/host/ward.sock, or set WARD_SOCKET there to where it is. Then, in the VM: ward get \(names[0])
             """)

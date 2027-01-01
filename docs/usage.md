@@ -180,9 +180,10 @@ ward get API_TOKEN
 ```
 
 The first read of each variable asks you. That VM can then read that variable for an hour without asking, or for as
-long as `ward serve --unlock` says. `ward lock` ends it, and so does any `allow` or `revoke` for the VM. Unlocking a
-space doesn't let a VM read without asking, and approving a VM's read doesn't open anything for your Mac's own
-programs.
+long as `ward serve --unlock` says. `ward lock` ends it, and so does any `allow` or `revoke` for the VM. A variable
+that you allowed with `--always`, or that is in a set marked `--always`, asks on every read, and the prompt for
+`allow` says so. Unlocking a space doesn't let a VM read without asking, and approving a VM's read doesn't open
+anything for your Mac's own programs.
 
 ### Getting the client into the VM
 
