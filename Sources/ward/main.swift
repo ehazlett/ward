@@ -39,6 +39,11 @@ Sync and backup:
   recover --from FILE    Restore a backup on a new Mac
   recover                Set up Touch ID again (--from-copy if the keyring is damaged)
 
+Virtual machines:
+  guest allow VM NAME... Let a VM read variables, asking you (--always to be asked each time)
+  guest ls               Show VMs and what they may read
+  guest revoke VM [NAME] Take that back, for some variables or the whole VM
+
 Phones:
   mobile                 Connect a phone app (run over SSH by the app)
   push [on|off]          Test, enable or disable phone notifications
@@ -55,10 +60,10 @@ Options:
   --space NAME           Use a space (default: the current one, or global)
   --global               Use the global space
   --set NAME             Use a named set of variables, such as prod
-  --always               Ask for Touch ID on every use (with add, set and update)
+  --always               Ask for Touch ID on every use (with add, set, update and guest allow)
   --use-unlock           Skip the prompt while unlocked or approved, and print no newline (with get)
   --as TEXT              Say what an automation such as swamp asks for (with get)
-  --json                 Print JSON (with ls, get and status)
+  --json                 Print JSON (with ls, get, status and guest ls)
 
 Exit codes for get and ls:
   1 error, 2 bad usage, 3 not found, 4 denied, 5 timed out, 6 could not ask, 7 not running
@@ -240,9 +245,10 @@ func main() throws {
         print("Space     \(s.space ?? "none found here, so global; --space NAME picks one")")
         for name in s.spaces { print("\(s.unlocked[name] == nil ? "Locked  " : "Unlocked")  \(name)\(s.unlocked[name].map { "  \(time($0)) left" } ?? "")") }
         let holds = s.holds ?? []
-        for h in holds where h.set == nil { print("Approved  \(h.what), \(time(h.seconds)) left") }
-        let sets = Dictionary(grouping: holds.filter { $0.set != nil }) { [$0.space, $0.set!, time($0.seconds)] }
+        for h in holds where h.set == nil && h.who == nil { print("Approved  \(h.what), \(time(h.seconds)) left") }
+        let sets = Dictionary(grouping: holds.filter { $0.set != nil && $0.who == nil }) { [$0.space, $0.set!, time($0.seconds)] }
         for (k, of) in sets.sorted(by: { $0.key.lexicographicallyPrecedes($1.key) }) { print("Approved  \(k[0])/\(k[1]): \(of.map(\.name).joined(separator: ", ")), \(k[2]) left") }
+        for h in holds { if let who = h.who { print("Approved  \(who): \(h.what), \(time(h.seconds)) left") } }
         print("Devices   \(s.devices.joined(separator: ", "))")
         if s.copies != "ok" { print("Copies    \(s.copies)") }
         if let sync = s.sync { (sync.isEmpty ? ["ok"] : sync).forEach { print("Sync      \($0)") } }
@@ -257,6 +263,46 @@ func main() throws {
         guard !name.isEmpty else { fail("Say which: ward status lists the devices.", 2) }
         _ = try ask(.unpair) { $0.name = name }
         print("\(name) can no longer unlock Ward. If it is lost, take its key out of ~/.ssh/authorized_keys as well.")
+    case "guest":
+        let vm = args.words.count > 2 ? args.words[2] : nil, names = Array(args.words.dropFirst(3))
+        switch args.words.dropFirst().first {
+        case "allow":
+            guard let vm, !names.isEmpty else { fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN", 2) }
+            let always = args.flags.contains("--always"), g = try ask(.allowGuest) { ($0.vm, $0.names, $0.always) = (vm, names, always) }.guests![0]
+            let strict = names.filter { n in g.permissions.contains { $0.name == n && $0.asks } }
+            let asks = always ? "Each read asks you."
+                : strict.isEmpty ? "The first read of each asks you."
+                : names.allSatisfy(strict.contains) ? "Each read asks you, as its set does."
+                : "Each read of \(strict.joined(separator: ", ")) asks you, as its set does. For the others, the first read of each does."
+            print("""
+            VM \(vm) may read \(names.joined(separator: ", ")) until you revoke it. \(asks)
+            Its socket is \(g.socket)
+            Bring that into the VM as /run/host/ward.sock, or set WARD_SOCKET there to where it is. Then, in the VM: ward get \(names[0])
+            """)
+        case "revoke":
+            guard let vm else { fail("Say which VM, as in: ward guest revoke dev", 2) }
+            _ = try ask(.revokeGuest) { ($0.vm, $0.names) = (vm, names.isEmpty ? nil : names) }
+            print(names.isEmpty ? "VM \(vm) may read nothing any more." : "VM \(vm) may no longer read \(names.joined(separator: ", ")).")
+        case "ls":
+            let r = try ask(.guests), guests = r.guests!
+            if args.flags.contains("--json") {
+                struct Out: Encodable { let guests: [Reply.Guest], problems: [String] }
+                return try printJSON(Out(guests: guests, problems: r.problems ?? []))
+            }
+            for p in r.problems ?? [] { print("Problem: \(p)") }
+            if guests.isEmpty { print("No VM may read anything. Allow one with: ward guest allow VM NAME") }
+            for g in guests {
+                print("\(g.name)  \(g.socket)")
+                if let p = g.problem { print("  no socket: \(p)") }
+                if let s = g.paused { print("  paused, \(time(s)) left: nobody said yes to its last requests") }
+                let wide = g.permissions.map(\.name.count).max() ?? 0
+                for p in g.permissions {
+                    let asks = p.seconds.map { "approved, \(time($0)) left" } ?? (p.always ? "always asks" : p.asks ? "always asks, as its set does" : "asks")
+                    print("  \(p.name.padding(toLength: max(wide, p.name.count), withPad: " ", startingAt: 0))  \(p.space)/\(p.set)  \(asks)  \(p.state.rawValue)")
+                }
+            }
+        default: fail("It is ward guest allow, ls or revoke.", 2)
+        }
     case "push":
         switch args.words.dropFirst().first {
         case "on":
@@ -294,7 +340,7 @@ func main() throws {
                 func note(_ name: String) -> String {
                     if i.always { return "  always asks" }
                     let set = i.kind == .ssh ? nil : i.name
-                    return status.holds?.first { $0.space == space && $0.set == set && $0.name == name }.map { "  approved, \(time($0.seconds)) left" } ?? ""
+                    return status.holds?.first { $0.who == nil && $0.space == space && $0.set == set && $0.name == name }.map { "  approved, \(time($0.seconds)) left" } ?? ""
                 }
                 func row(_ kind: String, _ name: String, _ rest: String) {
                     print("  \(kind)  \((name.padding(toLength: max(wide, name.count), withPad: " ", startingAt: 0) + rest))")

@@ -107,18 +107,24 @@ struct Keyring: Codable, Equatable {
     /// Whether an SSH key asks every time, as any version of it can have it do.
     func asks(_ key: Item) -> Bool { key.always || sync?.others.contains { $0.item.id == key.id && $0.item.always } == true }
 
-    /// Whether something is still there, in that space and set, and doesn't ask every time. Versions not
-    /// combined yet count: what any of them has is there, and what any of them has ask does.
-    func stands(_ thing: Thing) -> Bool {
+    /// Whether something is still there, in that space and set. Versions not combined yet count: what any of
+    /// them has is there.
+    func has(_ thing: Thing) -> Bool {
         guard space(id: thing.space) != nil else { return false }
         switch thing {
-        case .key(let space, let id):
-            let all = (items + (sync?.others.map(\.item) ?? [])).filter { $0.kind == .ssh && $0.id == id && $0.space == space }
-            return !all.isEmpty && !all.contains(where: asks)
-        case .variable(let space, let set, let name):
-            return variables(in: set, space: space).contains(name) && !asks(name, in: set, space: space)
+        case .key(let space, let id): return !keys(id, space).isEmpty
+        case .variable(let space, let set, let name), .guest(_, _, let space, let set, let name): return variables(in: set, space: space).contains(name)
         }
     }
+    /// Whether it is there and doesn't ask every time, which it does if any version has it do so.
+    func stands(_ thing: Thing) -> Bool {
+        guard has(thing) else { return false }
+        switch thing {
+        case .key(let space, let id): return !keys(id, space).contains(where: asks)
+        case .variable(let space, let set, let name), .guest(_, _, let space, let set, let name): return !asks(name, in: set, space: space)
+        }
+    }
+    private func keys(_ id: String, _ space: String) -> [Item] { (items + (sync?.others.map(\.item) ?? [])).filter { $0.kind == .ssh && $0.id == id && $0.space == space } }
     var shares: Bool { items.contains { $0.also != nil } || sync?.others.contains { $0.item.also != nil } == true }
 }
 
@@ -207,6 +213,24 @@ enum Crypto {
     static func devicesAreGenuine(_ ring: Keyring, global: SymmetricKey) throws -> Bool {
         let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: global, info: Data("ward/v1/devices".utf8), outputByteCount: 32)
         return HMAC<SHA256>.isValidAuthenticationCode(ring.devicesTag, authenticating: try JSONEncoder.stable.encode(ring.devices), using: key)
+    }
+
+    /// Proves that someone who could open the space let a VM read a variable, and how.
+    static func guestTag(_ p: Permission, vm: String, key: SymmetricKey) throws -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: try guestText(p, vm), using: guestKey(key)))
+    }
+    private static func guestKey(_ key: SymmetricKey) -> SymmetricKey { HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("ward/v1/guest".utf8), outputByteCount: 32) }
+    private static func guestText(_ p: Permission, _ vm: String) throws -> Data { try JSONEncoder.stable.encode([vm, p.space, p.set, p.name, p.always ? "always" : "holds"]) }
+
+    /// Whether a permission is genuine, by the keys of its space at hand: the present one, and others it had
+    /// (`SPACE#NAME`). Nil without the present one, and where it had another that none of these opens: that
+    /// may be the one it was made with.
+    static func isGenuine(_ p: Permission, vm: String, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
+        guard let now = keys[space.id], let text = try? guestText(p, vm) else { return nil }
+        let some = [now] + keys.filter { $0.key.hasPrefix(space.id + "#") }.values, all = some + some.flatMap { older(space, $0) }
+        if all.contains(where: { HMAC<SHA256>.isValidAuthenticationCode(p.tag, authenticating: text, using: guestKey($0)) }) { return true }
+        let known = Set(all.map { name($0, space: space.id) })
+        return space.former?.keys.contains { !known.contains($0) } == true ? nil : false
     }
 
     static func check(_ key: SymmetricKey, space: String) -> Data {

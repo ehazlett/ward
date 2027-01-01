@@ -14,8 +14,9 @@ public struct Pending: Codable, Equatable {
     public var seconds: Double
     public var since: Date
     /// "hold": a yes lets only what `purpose` names go on without asking, for `seconds`, and unlocks no
-    /// space. Nil for an unlock, and for what leaves nothing open. One that a reader doesn't know is to
-    /// be shown as something to answer at the Mac, and not as an unlock.
+    /// space. "permission": a yes lasts until it is revoked, and unlocks nothing; `seconds` means nothing.
+    /// Nil for an unlock, and for what leaves nothing open. One that a reader doesn't know is to be shown
+    /// as something to answer at the Mac, and not as an unlock.
     public var effect: String?
 }
 
@@ -30,6 +31,8 @@ public struct Hold: Codable, Equatable {
     /// Nil for an SSH key.
     public var set: String?
     public var name: String
+    /// Whom it is for, where that is not this Mac's own programs: "VM dev".
+    public var who: String?
 }
 
 /// Holds the secrets, and lets them be used only while a person has said so.
@@ -56,6 +59,8 @@ public final class Broker {
         public var active: Double = 120
         /// How soon Touch ID is tried again after it could not ask.
         public var retry: Double = 5
+        /// What VMs are held to.
+        var guests = Guests.Limits()
         public init() {}
     }
     static let longest: Double = 12 * 3600
@@ -73,22 +78,53 @@ public final class Broker {
         case change
         /// Always asks, and opens nothing.
         case once
+        /// A VM's read of this, which a yes opens to that VM for a time. Asks unless it is held: a space that
+        /// is open says nothing of a VM. With `asks` each read does, and a yes opens nothing.
+        case guest(Thing, asks: Bool)
+        /// Lets a VM read something from now on. Always asks, and opens nothing by itself.
+        case permit(vm: String)
 
-        var isUnlock: Bool { if case .unlock = self { true } else { false } }
+        /// It goes straight to Touch ID, also while something watches: the person has just asked for it, or
+        /// needs to see all of its text.
+        var isDirect: Bool { switch self { case .unlock, .permit: true; default: false } }
+    }
+
+    /// The VM's side of a read.
+    final class Guest {
+        let vm: String
+        /// Whether its connection ended. What it is served by lives on then.
+        let isGone: () -> Bool
+        /// Its prompt was up, or something else showed it, so the person was troubled with it.
+        var prompted = false, shown = false
+        var asked: Bool { prompted || shown }
+        /// It had a yes of its own.
+        var approved = false
+        fileprivate var counted = false
+        init(vm: String, isGone: @escaping () -> Bool) { (self.vm, self.isGone) = (vm, isGone) }
     }
 
     private final class Waiting {
         let info: Pending, needs: [Space], kind: Kind, deadline: Double
+        /// When it was made.
+        let began = uptime()
         /// What the person is told here.
         let reason: String
         /// It is ssh's, which tries its next key at once when one is refused.
         let quietly: Bool
-        var keys: [String: SymmetricKey]?, failure: Error?, chosen: Bool
+        var keys: [String: SymmetricKey]? { didSet { noteEnd() } }
+        var failure: Error? { didSet { noteEnd() } }
+        /// When it was answered, or given up.
+        private(set) var ended: Double?
+        private func noteEnd() { if ended == nil, settled { ended = uptime() } }
+        var chosen: Bool
         init(info: Pending, needs: [Space], kind: Kind, reason: String, quietly: Bool, deadline: Double, chosen: Bool) {
             (self.info, self.needs, self.kind, self.reason, self.quietly, self.deadline, self.chosen) = (info, needs, kind, reason, quietly, deadline, chosen)
         }
         /// Only for Touch ID on this Mac: pairing a phone.
         var here = false
+        /// Set for a VM's read. It is listed, and can be answered, once it is its turn; all else is at once.
+        var guest: Guest?
+        var listed = true
         /// Why this Mac could not ask, while a phone still may, and when it tries again.
         var stuck: (why: String, retry: Double)?
         /// All phones were told of it, or were left to another request that they were told of.
@@ -124,6 +160,13 @@ public final class Broker {
     private var held = Holds()
     private var waiting: [Waiting] = []
     private var asking: Waiting?
+    /// When the last prompt of any kind went, and the last listed request ended that is no longer in `waiting`.
+    private var promptEnded = -Double.infinity, listedEnded = -Double.infinity
+    /// What VMs may read.
+    let guests: Guests
+    var guestLimits: Guests.Limits { options.guests }
+    /// For tests: between the yes to an `allow` and its being written.
+    var onPermit: () -> Void = {}
     /// Spaces a person just refused a sign-in for, so ssh trying its next key does not ask again at once.
     private var refused: [Set<String>: Double] = [:]
     /// Grows with every change to what waits or is open, for `watch`. Starts at the time, so one
@@ -133,7 +176,9 @@ public final class Broker {
     private var watched = -Double.infinity
     /// Unlocks put to phones and not yet answered. Each is answered once.
     private var offers: [String: Offered] = [:]
-    private struct Offered { let key: P256.KeyAgreement.PrivateKey, device: Device, spaces: [Space], request: String?, seconds: Double, until: Double }
+    private struct Offered { let key: P256.KeyAgreement.PrivateKey, device: Device, spaces: [Space], request: String?, seconds: Double, until: Double, terms: Int }
+    /// The `terms` last heard from each phone since Ward started, by its device's id.
+    private var heard: [String: Int] = [:]
     /// Where phones are told that something waits, by their device's id.
     private var pushTo: [String: Push.Phone]
     private let push: Push.Send
@@ -152,9 +197,11 @@ public final class Broker {
         self.push = push ?? Push.Relay(home: home).send
         pushTo = Push.load(Push.phonesFile(home)) ?? [:]
         ring = try home.load()
+        guests = Guests(home: home, limits: options.guests, note: Self.noting(home, logging))
+        guests.serve = { [weak self] link, vm in if let self { GuestProtocol.serve(link, vm, self) } }
         copy(ring)
         Thread.detachNewThread { [weak self] in while let self { self.askNext() } }
-        Thread.detachNewThread { [weak self] in while self != nil { Thread.sleep(forTimeInterval: 1); self?.expire() } }
+        Thread.detachNewThread { [weak self] in while self != nil { Thread.sleep(forTimeInterval: 1); self?.expire(); self?.guests.flush() } }
     }
 
     // MARK: setting up
@@ -225,46 +272,53 @@ public final class Broker {
     // MARK: asking
 
     /// The keys of `needs`, once a person has allowed it. `what` names what is used, for the prompt, and
-    /// `action` what for; without them `purpose` says it all.
+    /// `action` what for; without them `purpose` says it all. `saying` is the whole prompt where it has words
+    /// of its own, and `onlyHere` keeps phones from answering.
     func authorize(_ needs: [Space], for caller: Caller, purpose: String, as kind: Kind = .once, what: String? = nil, to action: String? = nil,
-                   quietly: Bool = false, here: String? = nil) throws -> [String: SymmetricKey] {
+                   quietly: Bool = false, saying: String? = nil, onlyHere: Bool = false, guest: Guest? = nil) throws -> [String: SymmetricKey] {
         lock.lock()
         defer { lock.unlock() }
         guard !isErased else { throw Self.erased }
         dropExpired()
         // Looked up just before, and maybe changed since.
-        if case .use(let things) = kind, !things.allSatisfy(ring.stands) { throw Self.changedSince }
+        guard Self.stands(kind, in: ring) else { throw Self.changedSince }
         if let keys = ready(needs, kind) { try checkRemoval(keys); return keys }
-        let ids = Set(needs.map(\.id))
+        if let guest, guests.isPaused(guest.vm) { throw Self.paused }
+        let ids = Set(needs.map(\.id)), hold = guest == nil ? options.hold : min(options.hold, options.guests.wait)
         if let until = refused[ids], until > uptime(), quietly { throw WardError("Refused.", .denied) }
         var info = Pending(id: String(Crypto.newID().prefix(8)), caller: caller, purpose: purpose, spaces: Self.names(needs), once: false,
                            seconds: min(options.unlock, Self.longest), since: Date())
         switch kind {
         case .unlock(let seconds): info.seconds = min(seconds, Self.longest)
-        case .use: info.effect = "hold"
-        case .change, .once: info.once = true
+        case .use, .guest(_, asks: false): info.effect = "hold"
+        case .change, .once, .guest(_, asks: true): info.once = true
+        case .permit: (info.once, info.effect) = (true, "permission")
         }
-        // Someone who asks to unlock has said what for: that goes straight to Touch ID.
-        let mine = Waiting(info: info, needs: needs, kind: kind, reason: here ?? Self.reason(info, kind, what, action ?? purpose), quietly: quietly,
-                           deadline: uptime() + options.hold, chosen: options.prompts && (kind.isUnlock || here != nil || !isWatched))
-        mine.here = here != nil
+        let mine = Waiting(info: info, needs: needs, kind: kind, reason: saying ?? Self.reason(info, kind, what, action ?? purpose), quietly: quietly,
+                           deadline: uptime() + hold, chosen: options.prompts && (kind.isDirect || onlyHere || !isWatched))
+        (mine.here, mine.guest, mine.listed) = (onlyHere, guest, guest == nil)
         waiting.append(mine)
-        changed()
+        if mine.listed { changed() }
         while !mine.settled {
             let left = mine.deadline - uptime()
             if left <= 0 {
-                mine.failure = WardError("Nobody answered in \(Int(options.hold)) seconds." + (mine.stuck.map { " This Mac could not ask: \($0.why)" } ?? ""), .timedOut)
+                mine.failure = WardError("Nobody answered in \(Int(hold)) seconds." + (mine.stuck.map { " This Mac could not ask: \($0.why)" } ?? ""), .timedOut)
                 break
             }
-            if caller.pid > 0, kill(caller.pid, 0) != 0, errno == ESRCH { mine.failure = WardError("What asked is gone."); break }
+            if let guest { if guest.isGone() { mine.failure = WardError("What asked is gone."); break } }
+            else if caller.pid > 0, kill(caller.pid, 0) != 0, errno == ESRCH { mine.failure = WardError("What asked is gone."); break }
             if options.prompts, !mine.chosen, !isWatched { mine.chosen = true; lock.broadcast() } // Herdr went away.
-            let due = here == nil ? tellInTurn(mine, left: left) : nil
+            var due = mine.listed ? nil : listInTurn(mine)
+            if guest != nil { noteShown() }
+            if mine.listed, !onlyHere { due = tellInTurn(mine, left: left) }
             lock.wait(until: Date(timeIntervalSinceNow: max(0.01, min(left, 1, due.map { $0 - uptime() } ?? 1))))
         }
         waiting.removeAll { $0 === mine }
-        changed()
+        if mine.listed { listedEnded = max(listedEnded, mine.ended ?? uptime()); changed() } else { lock.broadcast() }
         if asking === mine { approver.cancel() } // It gave up, or was answered elsewhere.
+        if guest != nil { settleGuest(mine) }
         if let failure = mine.failure {
+            if guest != nil { throw failure is Refusal ? WardError("Refused.", .denied) : failure } // `read` logs it.
             note(failure is Refusal ? "refused" : "failed", caller, purpose)
             if failure is Refusal { throw WardError("Refused.", .denied) }
             throw failure
@@ -285,6 +339,7 @@ public final class Broker {
         case .change, .once:
             if let what { return "use \(what) just this once, for \(who) to \(action)" }
             return "allow just this once: \(who) wants to \(action)"
+        case .guest, .permit: return action // They have words of their own.
         }
     }
 
@@ -301,7 +356,8 @@ public final class Broker {
     private func ready(_ needs: [Space], _ kind: Kind) -> [String: SymmetricKey]? {
         var things: [Thing] = []
         switch kind {
-        case .unlock, .once: return nil
+        case .unlock, .once, .permit, .guest(_, asks: true): return nil
+        case .guest(let thing, asks: false): return held.keys(of: thing.space, for: [thing])
         case .use(let some): things = some
         case .change: break
         }
@@ -317,12 +373,18 @@ public final class Broker {
     /// Puts one waiting request to the person at a time.
     private func askNext() {
         lock.lock()
-        guard let next = waiting.first(where: { $0.chosen && !$0.settled && ($0.stuck?.retry ?? 0) <= uptime() }) else {
-            lock.wait(until: Date(timeIntervalSinceNow: 1))
+        // The person's own first. A VM chooses when its own request ends, so the next prompt for one keeps
+        // away from a finger that is meant for the last.
+        let now = uptime(), early = promptEnded + options.guests.gap - now
+        func may(_ w: Waiting) -> Bool { w.chosen && w.listed && !w.settled && (w.stuck?.retry ?? 0) <= now }
+        guard let next = waiting.first(where: { $0.guest == nil && may($0) }) ?? (early > 0 ? nil : waiting.first(where: may)) else {
+            lock.wait(until: Date(timeIntervalSinceNow: early > 0 ? min(1, early) : 1))
             lock.unlock()
             return
         }
         asking = next
+        next.guest?.prompted = true
+        approver.begin()
         let device = ring.own
         lock.unlock()
 
@@ -333,31 +395,45 @@ public final class Broker {
 
         lock.lock()
         asking = nil
+        promptEnded = uptime()
         switch answer {
         case .success(let keys):
             guard !next.settled else { break } // It gave up while the finger was on its way.
             allow(next, with: keys)
         case .failure(let error):
             guard !next.settled else { break } // Taken down: it was answered elsewhere, or gave up.
-            if error is Unavailable, !next.here, phoneCanOpen(next.needs) {
-                next.stuck = (error.localizedDescription, uptime() + options.retry)
-                break
+            if let error = error as? Unavailable {
+                if !error.wasUp { next.guest?.prompted = false } // Nobody saw one.
+                if !next.here, phoneCanOpen(next) {
+                    next.stuck = (error.localizedDescription, uptime() + options.retry)
+                    noteShown()
+                    break
+                }
             }
             // Not a no, but Touch ID that could not ask, or could not open anything.
-            if error is Refusal { refuse(next) } else { next.failure = WardError(error.localizedDescription, .cannotAsk) }
+            if error is Refusal { refuse(next) } else { next.failure = WardError(error.localizedDescription + hint(next), .cannotAsk) }
         }
         changed()
         lock.unlock()
     }
 
-    private func phoneCanOpen(_ needs: [Space]) -> Bool {
-        ring.present.contains { d in d.kind == .phone && needs.allSatisfy { $0.wraps[d.id] != nil } }
+    private func phoneCanOpen(_ w: Waiting) -> Bool {
+        ring.present.contains { d in d.kind == .phone && w.needs.allSatisfy { $0.wraps[d.id] != nil } && shown(w, terms: terms(of: d.id)) != nil }
+    }
+    /// What would have a phone answer instead, where one is paired that cannot be shown this.
+    private func hint(_ w: Waiting) -> String {
+        guard case .permit = w.kind, ring.present.contains(where: { $0.kind == .phone && terms(of: $0.id) < 1 }) else { return "" }
+        return " A phone can answer this if its app supports it. If you have just updated the app, open it once."
     }
 
     /// The person said no to a waiting request, here or elsewhere. Others fail with it only where that
     /// answers them too.
     private func refuse(_ w: Waiting) {
         w.failure = Refusal()
+        if let guest = w.guest { // Nobody else's. Whoever says no has seen it.
+            guest.shown = true
+            return settleGuest(w)
+        }
         let ids = Set(w.needs.map(\.id))
         if w.quietly { refused[ids] = uptime() + 5 }
         for other in waiting where !other.settled {
@@ -370,7 +446,9 @@ public final class Broker {
     }
 
     /// Lets a waiting request go on, and opens what it was for.
-    private func allow(_ w: Waiting, with keys: [String: SymmetricKey], from phone: String? = nil) {
+    /// `terms` are those of the phone it came from, if one did.
+    private func allow(_ w: Waiting, with keys: [String: SymmetricKey], from phone: String? = nil, terms: Int = .max) {
+        w.guest?.approved = true
         w.keys = keys
         let place = phone.map { ", on \($0)" } ?? ""
         switch w.kind {
@@ -380,7 +458,13 @@ public final class Broker {
             letGo()
             let begun = list(things).map(\.what)
             if !begun.isEmpty { note("approved", w.info.caller, "\(begun.joined(separator: ", ")) for \(Self.duration(w.info.seconds))\(place)") }
-        case .change, .once: if phone != nil { note("approved", w.info.caller, w.info.purpose + place) }
+        case .guest(let thing, asks: false) where terms >= 1:
+            // Only for the permission as it was asked for. What was changed meanwhile is for this read to see.
+            guard case .guest(let vm, let change, _, _, _) = thing, guests.changes(of: vm) == change else { break }
+            held.start([thing], with: keys, until: uptime() + w.info.seconds)
+            letGo()
+            for h in list([thing]) { note("approved", w.info.caller, "\(h.what) for \(Self.duration(w.info.seconds)), through \(w.info.caller.command)\(place)") }
+        case .change, .once, .guest, .permit: if phone != nil { note("approved", w.info.caller, w.info.purpose + place) }
         }
     }
 
@@ -394,6 +478,53 @@ public final class Broker {
     private func letGo() {
         dropExpired() // A space may have got another key while the person was asked.
         for w in waiting where !w.settled { w.keys = ready(w.needs, w.kind) }
+    }
+
+    /// Whether what a request is for is still as it was asked. A VM's read that asks each time only needs
+    /// it to be there.
+    private static func stands(_ kind: Kind, in ring: Keyring) -> Bool {
+        switch kind {
+        case .use(let things): things.allSatisfy(ring.stands)
+        case .guest(let thing, let asks): asks ? ring.has(thing) : ring.stands(thing)
+        case .unlock, .change, .once, .permit: true
+        }
+    }
+
+    // MARK: a VM's requests
+
+    private static let paused = WardError("Its requests are refused for a while.", .denied)
+    private static func revoked(_ vm: String) -> WardError { WardError("\(Guests.who(vm)) was revoked.") }
+
+    /// Lists a VM's request once it is the first of that VM's, and no listed request of any kind has just
+    /// ended: it must not take that one's place under a finger on a phone. Gives back when to look again, if
+    /// that is known. With `lock` held.
+    private func listInTurn(_ w: Waiting) -> Double? {
+        guard waiting.first(where: { $0.guest?.vm == w.guest?.vm && !$0.settled }) === w else { return nil }
+        let last = waiting.reduce(listedEnded) { $1.listed ? max($0, $1.ended ?? -.infinity) : $0 }, due = last + options.guests.gap
+        guard uptime() >= due else { return due }
+        w.listed = true
+        changed()
+        return nil
+    }
+
+    /// Notes which of the VMs' requests the person has before them now. With `lock` held.
+    private func noteShown() {
+        let isSeen = isWatched || seen.values.contains { $0.watches > 0 || uptime() - $0.watched < 3 }
+        for w in waiting where w.listed && !w.settled && (isSeen || w.stuck != nil) { w.guest?.shown = true }
+    }
+
+    /// Counts how a VM's request ended, if the person was troubled with it, and has the VM pause where that
+    /// is due, its others that wait included. With `lock` held.
+    private func settleGuest(_ w: Waiting) {
+        guard let g = w.guest, !g.counted else { return }
+        g.counted = true
+        if g.approved { guests.approved(g.vm); return }
+        // What the person did elsewhere is not the VM's doing: an `allow`, a `revoke`, a change.
+        guard g.asked, let failure = w.failure, ![Self.changedSince, Self.erased].contains(failure as? WardError),
+              case .guest(.guest(_, let change, _, _, _), _) = w.kind, guests.changes(of: g.vm) == change else { return }
+        guard guests.missed(g.vm, refused: failure is Refusal) else { return }
+        for other in waiting where other.guest?.vm == g.vm && !other.settled { other.failure = Self.paused }
+        changed()
     }
 
     private func changed() { version += 1; lock.broadcast() }
@@ -411,6 +542,7 @@ public final class Broker {
             seen[phone, default: Seen()].watches += 1
             lock.broadcast() // What waits may be shown there now.
         }
+        noteShown()
         let deadline = uptime() + min(max(seconds, 0), 60)
         while version == since, uptime() < deadline, pid <= 0 || kill(pid, 0) == 0 { lock.wait(until: Date(timeIntervalSinceNow: 0.5)) }
         if !isPhone { watchers -= 1; watched = uptime() }
@@ -438,19 +570,20 @@ public final class Broker {
 
     // MARK: the control socket's questions
 
-    public var pending: [Pending] { lock.withLock { waiting.filter { !$0.settled }.map(\.info) } }
+    public var pending: [Pending] { lock.withLock { waiting.filter { $0.listed && !$0.settled }.map(\.info) } }
 
     /// Puts a waiting request to Touch ID. It approves nothing by itself.
     public func approve(_ id: String) throws { try settle(id) { $0.chosen = true; $0.stuck?.retry = 0 } }
     public func deny(_ id: String) throws { try settle(id, refuse) }
-    private func settle(_ id: String, onPhone: Bool = false, _ change: (Waiting) -> Void) throws {
+    /// `terms` are a phone's, if one answers.
+    private func settle(_ id: String, terms: Int? = nil, _ change: (Waiting) -> Void) throws {
         try lock.withLock {
-            change(try waitingRequest(id, onPhone: onPhone))
+            change(try waitingRequest(id, terms: terms))
             lock.broadcast()
         }
     }
-    private func waitingRequest(_ id: String, onPhone: Bool) throws -> Waiting {
-        guard let w = waiting.first(where: { $0.info.id == id && !$0.settled && !(onPhone && $0.here) }) else {
+    private func waitingRequest(_ id: String, terms: Int? = nil) throws -> Waiting {
+        guard let w = waiting.first(where: { $0.info.id == id && $0.listed && !$0.settled }), terms == nil || shown(w, terms: terms!) != nil else {
             throw WardError("Nothing waits with the id \(plain(id, max: 40)).")
         }
         return w
@@ -461,8 +594,8 @@ public final class Broker {
         get { lock.withLock { _update } }
         set { lock.withLock { _update = newValue } }
     }
-    /// Nothing is unlocked, no approval lasts and nobody waits.
-    var isIdle: Bool { unlocked.isEmpty && holds.isEmpty && pending.isEmpty }
+    /// Nothing is unlocked, no approval lasts and nobody waits, VMs aside: one could make requests at will.
+    var isIdle: Bool { unlocked.isEmpty && holds.isEmpty && lock.withLock { !waiting.contains { $0.guest == nil && !$0.settled } } }
 
     /// Seconds each open space has left.
     public var unlocked: [String: Double] {
@@ -483,10 +616,13 @@ public final class Broker {
                 guard let name = ring.versions(of: id).first?.item.name else { return nil }
                 return Hold(what: "\(space)/\(name)", seconds: end - now, space: space, name: name)
             case .variable(_, let set, let name): return Hold(what: "\(space)/\(set)/\(name)", seconds: end - now, space: space, set: set, name: name)
+            case .guest(let vm, _, _, let set, let name):
+                return Hold(what: "\(space)/\(set)/\(name)", seconds: end - now, space: space, set: set, name: name, who: Guests.who(vm))
             }
         }
         // Two Macs can each have made a space of one name.
-        return Dictionary(all.map { ($0.what, $0) }) { $0.seconds < $1.seconds ? $0 : $1 }.values.sorted { ($0.space, $0.set ?? "", $0.name) < ($1.space, $1.set ?? "", $1.name) }
+        return Dictionary(all.map { ([$0.what, $0.who], $0) }) { $0.seconds < $1.seconds ? $0 : $1 }.values
+            .sorted { ($0.space, $0.set ?? "", $0.name, $0.who ?? "") < ($1.space, $1.set ?? "", $1.name, $1.who ?? "") }
     }
     /// One of each name.
     public var spaces: [Space] { lock.withLock { ring.spaces.reduce(into: []) { all, s in if !all.contains(where: { $0.name == s.name }) { all.append(s) } } } }
@@ -545,11 +681,40 @@ public final class Broker {
 
     // MARK: telling phones
 
-    /// The phone the person uses now: its app is in front, and it was touched last, not long ago.
-    private var activePhone: String? {
+    /// What a phone is shown of a request, by what its app says it knows (`Phone.Ask.terms`). Nil is nothing:
+    /// then it is not told of it either, and cannot answer it. With `lock` held.
+    private func shown(_ w: Waiting, terms: Int) -> Pending? {
+        guard !w.here, w.listed else { return nil }
+        var p = w.info
+        switch w.kind {
+        case .permit where terms < 1: return nil
+        // One that could only say that this unlocks the space has it for one read.
+        case .guest where terms < 1: (p.once, p.effect) = (true, nil)
+        default: break
+        }
+        return p
+    }
+    /// What the app on a phone last said it knows. Also from before a restart, for one that is told of requests.
+    private func terms(of phone: String) -> Int { heard[phone] ?? pushTo[phone]?.terms ?? 0 }
+    /// Every ask of a phone says it. An app that was put back to an older version says nothing, and must not
+    /// have the newer one's again after a restart.
+    private func hear(_ terms: Int?, from device: Device) {
+        lock.withLock {
+            let now = max(0, terms ?? 0)
+            if self.terms(of: device.id) != now { lock.broadcast() }
+            heard[device.id] = now
+            guard var to = pushTo[device.id], (to.terms ?? 0) != now else { return }
+            to.terms = now == 0 ? nil : now
+            try? keepPush(to, for: device) // If that fails, the next ask tries again.
+        }
+    }
+
+    /// The phone the person uses now, of those that show `w`: its app is in front, and it was touched last,
+    /// not long ago.
+    private func activePhone(for w: Waiting) -> String? {
         let now = uptime()
         return seen.filter { id, s in
-            (s.watches > 0 || now - s.watched < 3) && now - s.input < options.active && ring.present.contains { $0.id == id }
+            (s.watches > 0 || now - s.watched < 3) && now - s.input < options.active && ring.present.contains { $0.id == id } && shown(w, terms: terms(of: id)) != nil
         }.max { $0.value.input < $1.value.input }?.key
     }
 
@@ -565,29 +730,35 @@ public final class Broker {
             return nil
         }
         // One that is left before its turn keeps it: the person was there a moment ago.
-        if let id = activePhone { w.active = (id, w.active?.since ?? now) }
+        if let id = activePhone(for: w) { w.active = (id, w.active?.since ?? now) }
         if let active = w.active {
             if now < active.since + options.tellActive { return active.since + options.tellActive }
             w.toldActive = now
             tellPhones(w, left: left, only: active.id)
             return now + options.tellOthers
         }
-        let asked = w.deadline - options.hold
-        if w.stuck != nil || now >= asked + options.tell { tellPhones(w, left: left); return nil }
-        return asked + options.tell
+        // Not at once for a VM where this Mac can't ask: it could ring a phone at any hour.
+        if (w.stuck != nil && w.guest == nil) || now >= w.began + options.tell { tellPhones(w, left: left); return nil }
+        return w.began + options.tell
     }
 
     /// Says on the phones that something waits, or on `only` one of them. Another that waits by then
-    /// is seen there as well, so it is not said twice. With `lock` held.
+    /// is seen there as well, so it is not said twice, if that phone is shown it. For one of the person's own,
+    /// VMs' requests do not count. With `lock` held.
     private func tellPhones(_ w: Waiting, left: Double, only: String? = nil) {
         if only == nil { w.told = true }
-        guard Push.isOn(home), !waiting.contains(where: { $0 !== w && !$0.settled && ($0.told || only.map($0.sentTo.contains) == true) }) else { return }
-        let phones = ring.present.filter { $0.kind == .phone && pushTo[$0.id] != nil && !w.sentTo.contains($0.id) && (only == nil || only == $0.id) }
+        guard Push.isOn(home) else { return }
+        func counts(_ other: Waiting, _ phone: String) -> Bool { !other.settled && (w.guest != nil || other.guest == nil) && shown(other, terms: terms(of: phone)) != nil }
+        let phones = ring.present.filter { d in
+            d.kind == .phone && pushTo[d.id] != nil && !w.sentTo.contains(d.id) && (only == nil || only == d.id) && shown(w, terms: terms(of: d.id)) != nil
+                && !waiting.contains { $0 !== w && counts($0, d.id) && ($0.told || (only != nil && $0.sentTo.contains(d.id))) }
+        }
         w.sentTo.formUnion(phones.map(\.id))
-        // Those that came together get here in any order: it is the first of them that is told of.
-        let first = waiting.first { !$0.settled && !$0.here } ?? w
-        let until = Date(timeIntervalSinceNow: first === w ? left : first.deadline - uptime()), info = first.info
+        if !phones.isEmpty { w.guest?.shown = true }
         for device in phones {
+            // Those that came together get here in any order: it is the first of them that is told of.
+            let first = w.guest != nil ? w : waiting.first { counts($0, device.id) } ?? w
+            let until = Date(timeIntervalSinceNow: first === w ? left : first.deadline - uptime()), info = first.info
             let to = pushTo[device.id]!
             pushing.async {
                 guard let problem = self.tell(device, at: to, info, until: until) else { return }
@@ -634,9 +805,11 @@ public final class Broker {
 
     func answer(_ ask: Phone.Ask, pid: Int32) throws -> Phone.Answer {
         var a = Phone.Answer()
+        let terms = ask.terms ?? 0
+        if let known = phone(ask.key) { hear(ask.terms, from: known) }
         if ask.kind == .watch {
             let w = watch(since: ask.since, seconds: ask.seconds ?? 0, for: pid, isPhone: true, phone: phone(ask.key)?.id, idle: ask.idle)
-            let mine = lock.withLock { waiting.filter { !$0.settled && !$0.here }.map(\.info) }, paired = phone(ask.key) != nil
+            let mine = lock.withLock { waiting.filter { !$0.settled }.compactMap { shown($0, terms: terms) } }, paired = phone(ask.key) != nil
             a.state = .init(version: w.version, paired: paired, pending: mine, unlocked: w.unlocked, spaces: w.spaces, push: Push.isOn(home), holds: paired ? w.holds : nil)
             return a
         }
@@ -644,16 +817,17 @@ public final class Broker {
         guard let device = phone(ask.key) else { throw WardError("This phone is not paired with Ward.") }
         let caller = Caller(pid: pid, command: "ward mobile", agent: device.name)
         switch ask.kind {
-        case .offer: a.offer = try offer(to: device, request: ask.request, spaces: ask.spaces, seconds: ask.seconds)
+        case .offer: a.offer = try offer(to: device, request: ask.request, spaces: ask.spaces, seconds: ask.seconds, terms: terms)
         case .release: try release(ask.offer ?? "", ask.sealed, from: device, caller)
         case .deny:
-            try settle(ask.request ?? "", onPhone: true, refuse)
+            try settle(ask.request ?? "", terms: terms, refuse)
         case .lock: if let some = ask.spaces { some.forEach { lockNow($0, for: caller) } } else { lockNow(nil, for: caller) }
         case .push:
             var to: Push.Phone?
             if let token = ask.token {
                 to = Push.Phone(token: token, app: ask.app ?? "", sandbox: ask.sandbox ?? false, tag: ask.tag, notices: ask.notices)
                 guard to != nil else { throw WardError("That is not where Apple finds an app.") }
+                to!.terms = terms > 0 ? terms : nil
             }
             try lock.withLock { try keepPush(to, for: device) }
         case .watch, .pair: break
@@ -680,7 +854,7 @@ public final class Broker {
         // One this Mac cannot open yet is given to the phone by the Mac that can.
         let mine = next.spaces.filter { s in next.own.map { s.wraps[$0.id] != nil } ?? false }
         let keys = try authorize(mine, for: caller, purpose: "unlock Ward from now on, if its screen shows \(code)",
-                                 here: "let \(name) unlock Ward from now on. Its screen must show \(code)")
+                                 saying: "let \(name) unlock Ward from now on. Its screen must show \(code)", onlyHere: true)
         try checkDevices(next, keys)
         next.devices.append(device)
         for i in next.spaces.indices {
@@ -706,7 +880,7 @@ public final class Broker {
         next.sync?.gone.append(device.id)
         for i in next.spaces.indices { next.spaces[i].wraps[device.id] = nil }
         next.devicesTag = try Crypto.devicesTag(next.devices, global: keys[global.id]!)
-        lock.withLock { offers = offers.filter { $0.value.device.id != device.id }; try? keepPush(nil, for: device) }
+        lock.withLock { offers = offers.filter { $0.value.device.id != device.id }; heard[device.id] = nil; try? keepPush(nil, for: device) }
         try commit(next)
         lock.withLock { note("unpaired", caller, device.name) }
     }
@@ -718,20 +892,20 @@ public final class Broker {
         }
     }
 
-    private func offer(to device: Device, request: String?, spaces names: [String]?, seconds: Double?) throws -> Phone.Offer {
+    private func offer(to device: Device, request: String?, spaces names: [String]?, seconds: Double?, terms: Int) throws -> Phone.Offer {
         let ttl = seconds ?? options.unlock
         guard ttl >= 1, ttl <= Self.longest else { throw WardError("An unlock lasts from a second to \(Self.duration(Self.longest)).") }
         let named = try names.map { try $0.flatMap(known) } ?? lock.withLock { ring.spaces.filter { $0.wraps[device.id] != nil } }
         return try lock.withLock {
             dropExpired()
-            let needs = try request.map { try waitingRequest($0, onPhone: true).needs } ?? named
+            let needs = try request.map { try waitingRequest($0, terms: terms).needs } ?? named
             guard !needs.isEmpty, offers.count < 32 else { throw WardError("There is nothing to unlock.") }
             let id = Crypto.newID(), key = P256.KeyAgreement.PrivateKey()
             let locked = try needs.map { s -> Phone.Offer.Locked in
                 guard let w = ring.space(id: s.id)?.wraps[device.id] else { throw WardError("\(device.name) cannot open \(s.name).") }
                 return .init(id: s.id, name: s.name, wrapped: .init(encapsulated: w.encapsulated, ciphertext: w.ciphertext))
             }
-            offers[id] = Offered(key: key, device: device, spaces: needs, request: request, seconds: ttl, until: uptime() + 120)
+            offers[id] = Offered(key: key, device: device, spaces: needs, request: request, seconds: ttl, until: uptime() + 120, terms: terms)
             return .init(id: id, device: device.id, key: key.publicKey.x963Representation, spaces: locked)
         }
     }
@@ -752,7 +926,8 @@ public final class Broker {
                 }
                 keys[s.id] = SymmetricKey(data: data)
             }
-            if let request = offer.request { allow(try waitingRequest(request, onPhone: true), with: keys, from: device.name) }
+            // What the app knew when it showed the request, which is what made the offer.
+            if let request = offer.request { allow(try waitingRequest(request, terms: offer.terms), with: keys, from: device.name, terms: offer.terms) }
             else { unlock(offer.spaces, with: keys, seconds: offer.seconds, for: caller) }
             changed()
         }
@@ -904,6 +1079,160 @@ public final class Broker {
     }
 
     private func decode(_ data: Data) throws -> [String: String] { try JSONDecoder.stable.decode([String: String].self, from: data) }
+
+    // MARK: VMs
+
+    /// A sheet of Touch ID's was read in full at this length.
+    private static let longestReason = 160
+
+    /// What the person is asked for a VM's read: for so long, or just this once when nil. What opens comes
+    /// first, and the name of the program at the other end, which the asking side can choose, last. That is
+    /// cut first, then those of the space and the set. Nil if it is still too long: a prompt never goes out
+    /// without all of the VM's name, the variable's or the time.
+    static func reason(_ vm: String, reads name: String, of space: String, _ set: String, for time: String?, through program: String) -> String? {
+        for (p, s) in [(20, 30), (10, 30), (10, 12)] {
+            let place = "\(plain(space, max: s))/\(plain(set, max: s))", by = plain(program, max: p)
+            let text = time.map { "open \(name) of \(place) to VM \(vm) for \($0), through \(by)" }
+                ?? "use \(name) of \(place) just this once, for VM \(vm), through \(by)"
+            if text.count <= longestReason { return text }
+        }
+        return nil
+    }
+
+    /// The value of a variable that a VM is allowed, once the person has said so. Nothing it does is kept in
+    /// the keyring. `change` is the VM's number of changes when `permission` was found.
+    func read(_ permission: Permission, change: Int, of vm: String, for caller: Caller, isGone: @escaping () -> Bool) throws -> String {
+        let p = permission, before = lock.withLock { ring }, guest = Guest(vm: vm, isGone: isGone)
+        let space = before.space(id: p.space), path = "\(space.map { plain($0.name, max: 80) } ?? "?")/\(p.set)/\(p.name), through \(caller.command)"
+        do {
+            let thing = Thing.guest(vm: vm, change: change, space: p.space, set: p.set, name: p.name), asks = p.always || before.asks(p.name, in: p.set, space: p.space)
+            guard let space, let own = before.own, space.wraps[own.id] != nil, before.has(thing) else { throw WardError("It is not there, or this Mac cannot open it yet.") }
+            let time = Self.duration(min(options.unlock, Self.longest))
+            guard let text = Self.reason(vm, reads: p.name, of: space.name, p.set, for: asks ? nil : time, through: caller.command) else { throw WardError("Its prompt would be too long.") }
+            let given = try authorize([space], for: caller, purpose: "read \(p.name) from \(plain(space.name, max: 80))/\(p.set), through \(caller.command)",
+                                      as: .guest(thing, asks: asks), saying: text, guest: guest)
+            // As a read here would have it, with what other Macs did. That can also bring the key that the
+            // permission was made with.
+            let (now, keys) = try tidy(given, keep: false)
+            guard let here = now.space(id: p.space), let key = keys[here.id], now.has(thing) else { throw Self.changedSince }
+            guard guest.approved || !now.asks(p.name, in: p.set, space: here.id) else { throw Self.changedSince }
+            let value = try opening([thing]) { () throws -> String in
+                guard Crypto.isGenuine(p, vm: vm, in: here, keys) == true else { throw WardError("What allows it was changed outside Ward, or its key is gone. Allow it again.") }
+                var out: [String: String] = [:]
+                for (s, item) in sets(p.set, with: p.name, in: [here], of: now) {
+                    out.merge(try decode(Crypto.open(item, space: s, key: key)).filter { $0.key == p.name && item.sets(of: $0.key).contains(p.set) }) { $1 }
+                }
+                guard let value = out[p.name] else { throw Self.changedSince }
+                return value
+            }
+            guard value.utf8.count <= options.guests.value else { throw WardError("It is too long for a VM.") }
+            guard guests.still(p, of: vm) else { throw Self.revoked(vm) }
+            note("read", caller, path)
+            return value
+        } catch {
+            let isNo = (error as? WardError)?.kind == .denied
+            // What the person had before them has an entry of its own. A VM can cause the rest at will.
+            if guest.asked { note(isNo ? "refused" : "failed", caller, path + (isNo ? "" : ": \(error.localizedDescription)")) }
+            else { guests.count(vm, isNo ? "blocked" : "failed", isNo ? "refused, as it has to pause" : "a read that nobody was asked about", name: p.name) }
+            throw error
+        }
+    }
+
+    /// Lets a VM read variables of one set from now on, and makes its socket, once the person has said so.
+    /// Each name replaces what the VM had of that name. They are looked for as `ward update` does, in the
+    /// first of `places` that has them all.
+    func allowGuest(_ vm: String, _ names: [String], in set: String?, of places: [String], always: Bool, for caller: Caller) throws {
+        guard Guests.isName(vm) else { throw WardError("A VM's name is small letters, digits and dashes, up to 32.") }
+        let names = names.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        guard !names.isEmpty else { throw WardError("Say which variables it may read.") }
+        let path = home.guestSocket(vm), room = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+        guard path.utf8.count <= room else { throw WardError("The socket's path would be too long for macOS, which takes \(room) characters: \(path)") }
+        let revokes = try guests.begin(vm)
+        defer { guests.ended(vm) }
+
+        let before = lock.withLock { ring }, homes = places.flatMap { (try? known($0)) ?? [] }, within = places.map { plain($0, max: 80) }.joined(separator: " or ")
+        func sets(_ s: Space) -> [String] {
+            let all = Set(before.items.filter { $0.kind == .env && $0.space == s.id }.flatMap { i in i.variables.flatMap(i.sets) + [i.name] })
+            return all.filter { set == nil || $0 == set }.filter { n in Set(names).isSubset(of: before.variables(in: n, space: s.id)) }.sorted()
+        }
+        guard let (space, found) = homes.lazy.map({ ($0, sets($0)) }).first(where: { !$0.1.isEmpty }) else {
+            let missing = names.first { n in !homes.contains { s in before.items.contains { $0.kind == .env && $0.space == s.id && $0.variables.contains(n) && (set == nil || $0.sets(of: n).contains(set!)) } } }
+            guard let missing else { throw WardError("Those are not all in one set of one space. Allow them one set at a time.") }
+            throw WardError("There is no variable \(plain(missing, max: 60)) in \(within)\(set.map { ", set \(plain($0, max: 60))" } ?? "").", .notFound)
+        }
+        guard found.count == 1 || found.contains("default") else {
+            throw WardError("\(names.count == 1 ? "\(names[0]) is" : "They are") in the sets \(found.joined(separator: " and ")). Say which one with --set.")
+        }
+        let from = found.contains("default") ? "default" : found[0], list = names.joined(separator: ", "), fewer = "Allow fewer at a time, or give the VM a shorter name."
+        // A name that is not shown must not be allowed.
+        guard list.count <= 80 else { throw WardError("Those names are too long to show in one prompt. \(fewer)") }
+        for n in names where [nil, "59 minutes"].contains(where: { Self.reason(vm, reads: n, of: space.name, from, for: $0, through: "0123456789") == nil }) {
+            throw WardError("The prompt for a read of \(n) would be too long to show. Give the VM a shorter name.")
+        }
+        // A set can have some of them ask each time, or all.
+        let strict = names.filter { always || before.asks($0, in: from, space: space.id) }, lasting = names.filter { !strict.contains($0) }
+        let how = lasting.isEmpty ? "asking each time" : "each for \(Self.duration(min(options.unlock, Self.longest))) per yes"
+        let what = lasting.isEmpty || strict.isEmpty ? list : "\(lasting.joined(separator: ", ")); asking each time: \(strict.joined(separator: ", "))"
+        let purpose = "let VM \(vm) read UNTIL REVOKED, \(how), from \(plain(space.name, max: 80))/\(from): \(what)"
+        guard let text = [40, 20].lazy.map({ "\(purpose) (asked by \(plain(caller.who, max: $0)))" }).first(where: { $0.count <= Self.longestReason }) else {
+            throw WardError("That is too long to show in one prompt. \(fewer)")
+        }
+        let keys = try authorize([space], for: caller, purpose: purpose, as: .permit(vm: vm), saying: text)
+        onPermit()
+        let now = lock.withLock { ring }
+        guard let key = keys[space.id], let here = now.space(id: space.id), here.check == nil || Crypto.isKey(key, of: here),
+              names.allSatisfy({ now.has(.variable(space: space.id, set: from, name: $0)) }) else { throw Self.changedSince }
+        try guests.add(names.map { n in
+            var p = Permission(space: space.id, set: from, name: n, always: always)
+            p.tag = try Crypto.guestTag(p, vm: vm, key: key)
+            return p
+        }, to: vm, since: revokes)
+        lock.withLock { if held.end(where: { $0.isOf(vm: vm) }) { changed() } }
+        note("allowed", caller, "VM \(vm): \(plain(space.name, max: 80))/\(from): \(list)\(always ? ", asking each time" : "")")
+    }
+
+    /// Takes variables away from a VM, or all it has with its socket. Asks nobody and waits for nobody: once
+    /// it returns, nothing more of their values goes out.
+    func revokeGuest(_ vm: String, _ names: [String]?, for caller: Caller) throws {
+        guard let (gone, all, problem) = guests.revoke(names, of: vm) else { throw WardError("No VM named \(plain(vm, max: 40)) is allowed anything.", .notFound) }
+        lock.withLock {
+            held.end { $0.isOf(vm: vm) }
+            for w in waiting where !w.settled {
+                switch w.kind {
+                case .permit(vm): w.failure = Guests.revoked(vm)
+                case .guest(.guest(vm, _, _, _, let name), _) where all || gone.contains { $0.name == name }: w.failure = Self.revoked(vm)
+                default: break
+                }
+            }
+            changed()
+        }
+        if all || !gone.isEmpty { note("revoked", caller, "VM \(vm)\(all ? "" : ": \(gone.map(\.name).joined(separator: ", "))")") }
+        if let problem { throw WardError("It is revoked, but that could not be saved, so it will be undone when Ward starts again: \(problem)") }
+        let missing = (names ?? []).filter { n in !gone.contains { $0.name == n } }
+        if !missing.isEmpty { throw WardError("VM \(vm) was not allowed \(missing.map { plain($0, max: 60) }.joined(separator: ", ")).\(gone.isEmpty ? "" : " The rest is revoked.")", .notFound) }
+    }
+
+    /// The VMs and what each may read. Asks nobody.
+    var guestList: [Reply.Guest] {
+        let all = guests.all
+        return lock.withLock {
+            dropExpired()
+            let ends = held.ends, now = uptime()
+            return all.map { g in
+                Reply.Guest(name: g.name, socket: g.socket, problem: g.problem, paused: g.paused, permissions: g.permissions.map { p in
+                    let thing = Thing.guest(vm: g.name, change: g.change, space: p.space, set: p.set, name: p.name), space = ring.space(id: p.space)
+                    var keys = open.filter { $0.key == p.space || $0.key.hasPrefix(p.space + "#") }.mapValues(\.key)
+                    keys.merge(held.keys(of: p.space, for: [thing]) ?? [:]) { mine, _ in mine }
+                    let state: Reply.Guest.State
+                    if let space, ring.has(thing) {
+                        state = switch Crypto.isGenuine(p, vm: g.name, in: space, keys) { case true?: .ok; case false?: .notGenuine; case nil: .notChecked }
+                    } else { state = .missing }
+                    return .init(name: p.name, space: space?.name ?? "?", set: p.set, always: p.always, asks: p.always || ring.asks(p.name, in: p.set, space: p.space),
+                                 state: state, seconds: ends[thing].map { $0 - now })
+                })
+            }
+        }
+    }
 
     // MARK: changes
 
@@ -1318,7 +1647,7 @@ public final class Broker {
         held.end { !next.stands($0) }
         for w in waiting where w.failure == nil {
             if isErased { w.failure = Self.erased }
-            else if case .use(let things) = w.kind, !things.allSatisfy(next.stands) { w.failure = Self.changedSince }
+            else if !Self.stands(w.kind, in: next) { w.failure = Self.changedSince }
         }
         changed()
     }
@@ -1357,6 +1686,7 @@ public final class Broker {
     /// With `lock` held.
     private func eraseNow() {
         guard !isErased else { return }
+        guests.erase() // First, so that an `allow` with its yes brings none back.
         do { try home.erase() } catch { note("failed", Caller(pid: 0, command: "sync"), "erase: \(error.localizedDescription)"); return }
         (isErased, open, held, offers, pushTo) = (true, [:], Holds(), [:], [:])
         replace(Keyring())
@@ -1483,9 +1813,9 @@ public final class Broker {
 
     /// Combines what two Macs did, now that its space can be opened. Gives the keyring with that done, and
     /// the keys that did it. While a change waits or an exchange runs, which save for themselves, it is a
-    /// copy for the one that asks: nothing of it is kept.
-    private func tidy(_ keys: [String: SymmetricKey]) throws -> (ring: Keyring, keys: [String: SymmetricKey]) {
-        let all = opened(and: keys), mayKeep = writing.try()
+    /// copy for the one that asks: nothing of it is kept. So it is with `keep` false.
+    private func tidy(_ keys: [String: SymmetricKey], keep: Bool = true) throws -> (ring: Keyring, keys: [String: SymmetricKey]) {
+        let all = opened(and: keys), mayKeep = keep && writing.try()
         defer { if mayKeep { writing.unlock() } }
         let before = lock.withLock { ring }
         var next = before
@@ -1508,14 +1838,18 @@ public final class Broker {
 
     private let logging = DispatchQueue(label: "ward.log")
     /// Names and commands, never a secret.
-    private func note(_ event: String, _ caller: Caller, _ detail: String) {
-        let entry = Entry(at: Date(), event: event, who: caller.who, pid: caller.pid, detail: detail)
-        logging.async { [home] in
-            guard let line = try? JSONEncoder.stable.encode(entry) else { return }
-            let fd = Darwin.open(home.log.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
-            guard fd >= 0 else { return }
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try? file.write(contentsOf: line + Data("\n".utf8))
+    private func note(_ event: String, _ caller: Caller, _ detail: String) { Self.noting(home, logging)(event, caller, detail) }
+    /// The same for what has no broker.
+    private static func noting(_ home: Home, _ logging: DispatchQueue) -> (String, Caller, String) -> Void {
+        { event, caller, detail in
+            let entry = Entry(at: Date(), event: event, who: caller.who, pid: caller.pid, detail: detail)
+            logging.async {
+                guard let line = try? JSONEncoder.stable.encode(entry) else { return }
+                let fd = Darwin.open(home.log.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+                guard fd >= 0 else { return }
+                let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                try? file.write(contentsOf: line + Data("\n".utf8))
+            }
         }
     }
 

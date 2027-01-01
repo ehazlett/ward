@@ -112,13 +112,15 @@ public enum Ward {
         let broker = try Broker(home: home, approver: parts().0, options: options, cloud: ICloud.shared)
         let control = try SocketServer(path: home.controlSocket) { Control.serve($0, broker) }
         let agent = try SocketServer(path: home.agentSocket) { AgentProtocol.serve($0, broker) }
+        broker.guests.start() // After those, whose paths are then known to be Ward's own.
+        func stop() { agent.stop(); control.stop(); broker.guests.stop() }
         print("Ward is running. SSH_AUTH_SOCK=\(home.agentSocket)")
         fflush(stdout)
         var stops: [DispatchSourceSignal] = []
         for s in [SIGINT, SIGTERM, SIGHUP] {
             signal(s, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: s, queue: .main)
-            source.setEventHandler { agent.stop(); control.stop(); exit(0) }
+            source.setEventHandler { stop(); exit(0) }
             source.resume()
             stops.append(source)
         }
@@ -131,12 +133,12 @@ public enum Ward {
                 broker.update = installed.replacement()
                 guard broker.update != nil, broker.isIdle else { return }
                 print("The app was replaced. Starting the new one."); fflush(stdout)
-                agent.stop(); control.stop(); exit(0) // launchd starts it again.
+                stop(); exit(0) // launchd starts it again.
             }
         }
         updates.activate()
         // launchd starts it again, to wait for a keyring. The answer goes out first.
-        broker.onErase = { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { agent.stop(); control.stop(); exit(0) } }
+        broker.onErase = { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { stop(); exit(0) } }
         guard let cloud = ICloud.shared else { withExtendedLifetime((stops, updates)) { dispatchMain() } }
         broker.exchange()
         // Asking what is new is a small request, and pushes were seen not to come, so Ward does not

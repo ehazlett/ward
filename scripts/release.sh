@@ -1,6 +1,8 @@
 #!/bin/bash
 # Makes a release: the app, notarized by Apple, and the Homebrew cask that installs it.
 #
+# With it goes the client for Linux VMs, which takes Go to build.
+#
 #   scripts/release.sh build 1.2.3 [--space NAME] [--set NAME]    tests, builds and notarizes; publishes nothing
 #   scripts/release.sh publish 1.2.3                              tags it, and puts it on GitHub and in the tap
 #
@@ -44,19 +46,24 @@ while [ $# -gt 0 ]; do
   esac
 done
 dist=.build/dist/$version app=.build/dist/$version/Ward.app zip=.build/dist/$version/Ward-$version.zip cask=.build/dist/$version/ward.rb
+guests=("$dist/ward-linux-arm64" "$dist/ward-linux-amd64" "$dist/ward-linux.sha256")
 [ -z "$(git status --porcelain)" ] || die "there are changes that are not committed"
 ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || [ "$verb" = publish ] || die "there is a v$version already"
 info() { plutil -extract "$1" raw -o - "$app/Contents/Info.plist"; }
 
 if [ "$verb" = build ]; then
+  command -v go >/dev/null || die "Go is needed for the client for VMs: https://go.dev/dl"
   rm -rf "$dist"; mkdir -p "$dist"
   echo "Testing…"
   swift test --parallel >"$dist/unit.log" 2>&1 & unit=$!
   scripts/e2e.sh >"$dist/e2e.log" 2>&1 & e2e=$!
-  bad=; wait $unit || bad="unit tests failed: $dist/unit.log"; wait $e2e || bad="$bad end-to-end checks failed: $dist/e2e.log"
+  (cd guest && go vet ./... && go test ./...) >"$dist/guest.log" 2>&1 & client=$!
+  bad=; wait $unit || bad="unit tests failed: $dist/unit.log"; wait $client || bad="$bad the client's tests failed: $dist/guest.log"; wait $e2e || bad="$bad end-to-end checks failed: $dist/e2e.log"
   [ -z "$bad" ] || die "$bad"
 
   WARD_VERSION=$version scripts/build-app.sh "$dist"
+  WARD_VERSION=$version scripts/build-guest.sh "$dist"
+  (cd "$dist" && shasum -a 256 ward-linux-arm64 ward-linux-amd64 >ward-linux.sha256)
   if strings "$app/Contents/MacOS/ward" | grep -q WARD_TEST_; then die "this is a test build, which approves everything"; fi
   [ "$("$app/Contents/MacOS/ward" version)" = "ward $version ($(git rev-parse --short HEAD))" ] || die "the app does not say it is $version"
   if [ -n "$notarize" ]; then
@@ -69,13 +76,14 @@ if [ "$verb" = build ]; then
   fi
   ditto -c -k --keepParent "$app" "$zip"
   sed -e "s|@VERSION@|$version|" -e "s|@SHA256@|$(shasum -a 256 "$zip" | cut -d' ' -f1)|" -e "s|@REPO@|$repo|g" scripts/ward.rb.in >"$cask"
-  echo "Made $zip and $cask"
+  echo "Made $zip, $cask and ${guests[*]}"
   [ -n "$notarize" ] && echo "Next: scripts/release.sh publish $version" || echo "It is not notarized, so it cannot be published."
   exit
 fi
 
 [ -f "$zip" ] && [ -f "$cask" ] || die "build it first: scripts/release.sh build $version"
 grep -q "$(shasum -a 256 "$zip" | cut -d' ' -f1)" "$cask" || die "$zip is not the one the cask is for. Build it again"
+(cd "$dist" && shasum -a 256 -c --quiet ward-linux.sha256) || die "the client for VMs is not the one that was built. Build it again"
 xcrun stapler validate -q "$app" >/dev/null || die "it is not notarized"
 [ "$(info WardCommit)" = "$(git rev-parse --short HEAD)" ] || die "it was built from $(info WardCommit), and this is another commit"
 
@@ -88,7 +96,8 @@ echo "Checking…"
 git rev-parse -q --verify "refs/tags/v$version" >/dev/null || git tag -a "v$version" -m "Ward $version"
 [ "$(git rev-parse "v$version^{commit}")" = "$(git rev-parse HEAD)" ] || die "v$version is another commit"
 git push "$remote" "v$version"
-gh release view "v$version" --repo "$repo" >/dev/null 2>&1 || gh release create "v$version" "$zip" --repo "$repo" --verify-tag --title "Ward $version" --generate-notes
+if gh release view "v$version" --repo "$repo" >/dev/null 2>&1; then gh release upload "v$version" "${guests[@]}" --repo "$repo" --clobber
+else gh release create "v$version" "$zip" "${guests[@]}" --repo "$repo" --verify-tag --title "Ward $version" --generate-notes; fi
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 curl -fsSL "$github/$repo/releases/download/v$version/Ward-$version.zip" -o "$work/ward.zip" || die "it cannot be downloaded from $github/$repo"
 cmp -s "$work/ward.zip" "$zip" || die "what GitHub has is not what was built"
