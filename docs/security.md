@@ -22,6 +22,14 @@
 - Where Macs sync, an approval is enough to check that this Mac was really removed, and to erase its keys if that was
   asked for. Using something approved also combines what two Macs changed in its space, so that you get the value
   that counts. Otherwise syncing waits for `ward unlock`: to accept a new Mac, for one.
+- A VM gets a socket of its own, which answers the read of one variable by name and nothing else. Both what the VM may
+  read and each read need your approval. What you allowed is kept in `guests.json`, on this Mac only, and sealed with
+  the space's key, so that a line added or changed there gives nothing.
+- Approving a VM's read opens one variable to that VM, for as long as an unlock lasts. It ends with the time, with
+  `ward lock`, with any `ward guest allow` or `revoke` for the VM, when Ward stops, and when the variable is removed,
+  moved or set to ask every time. It unlocks nothing for other programs, and an unlock opens nothing to a VM. As above,
+  this is a rule of Ward's, which has the space's key in memory meanwhile.
+- A new version of Ward starts only once such approvals have ended, like any other.
 - Ward gets the calling process from the kernel, not from what the caller says. Each use is recorded in
   `log.jsonl`, without values.
 
@@ -29,6 +37,20 @@
 
 - While something is approved, any program running as you that can reach it can use it, not only the one that asked.
   The prompt says so. While a space is unlocked, that goes for everything in it.
+- A VM's name says which socket was used, and nothing more. Whatever can open the socket has what you allowed the VM,
+  and shares an approval while it lasts: every program in the VM, another VM on any platform that is given the same
+  socket, and any program running as you. Keeping one VM from another's socket is up to your VM platform. With
+  `--always`, each read asks. The program that a prompt names after "through" is the one that carries the socket, and
+  only a label.
+- A variable that a VM has read can't be taken back. Revoking stops further reads. If you don't trust the VM any
+  more, replace the value.
+- A VM can learn from the answers whether you refused, didn't answer or couldn't be asked, and from a quick one that
+  an approval lasts. It isn't told whether a variable exists that it may not read.
+- `ward guest revoke` holds as long as `guests.json` isn't put back. Someone who can write to your files could restore an
+  older copy, which brings back what you had allowed then once Ward restarts.
+- With an app that supports it, a phone can allow a VM to read something until you revoke it, and revoking takes the
+  Mac or SSH. To end a VM's approval from a phone, use the app's lock button if it shows such approvals. Otherwise
+  unlock and then lock in the app, or run `ward lock` over SSH.
 - Ward works out the current space from terminal labels, which other programs running as you can change. Check
   the prompt: it starts with what you would open, and its space. The names after that come from the program that asks.
 - A command that gets your variables can print, save or send them.

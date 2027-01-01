@@ -25,9 +25,11 @@ space's value is used. Git worktrees use their repository's space. Without Herdr
 | `ward add`, `ward set`, `ward update --always` | that one change |
 | `ward unlock` | everything in the space and in `global`, for an hour |
 | `ward get`, and anything that removes, moves, renames or pairs | that one time |
+| `ward guest allow` | a VM may read those variables until you revoke it |
+| a VM's `ward get NAME` | that variable, for that VM, for an hour |
 
 During that hour, any of your programs can use what you approved. Ward doesn't ask for what an unlock covers, except
-for the last row, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
+for the last three rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
 `ward run` ask again.
 
 To approve several things at once, use a whole set with `ward run` or `ward get --json --use-unlock`, or open everything
@@ -155,6 +157,80 @@ SSH keys have `"kind": "ssh"`, plus `type`, `fingerprint` and `publicKey`. New f
 
 Only 3 means the variable doesn't exist. `ward run` exits with your command's code.
 
+## Virtual machines
+
+A program in a VM on your Mac can read a variable from Ward, if you allowed that VM the variable and approve the
+read. It reaches nothing else: it can't list, change, unlock or sign.
+
+```sh
+ward guest allow dev API_TOKEN NPM_TOKEN      # also --space, --global, --set
+ward guest allow dev DEPLOY_KEY --always      # ask on every read
+ward guest ls                                 # also --json
+ward guest revoke dev DEPLOY_KEY              # or without a name, for the whole VM
+```
+
+`allow` always asks for Touch ID, and lasts until you revoke it. It makes a socket for the VM and prints its path,
+such as `~/.local/share/ward/guest/dev.sock`. Whatever can open that socket counts as the VM `dev`, so give each VM
+its own.
+
+In the VM:
+
+```sh
+ward get API_TOKEN
+```
+
+The first read of each variable asks you. That VM can then read that variable for an hour without asking, or for as
+long as `ward serve --unlock` says. `ward lock` ends it, and so does any `allow` or `revoke` for the VM. Unlocking a
+space doesn't let a VM read without asking, and approving a VM's read doesn't open anything for your Mac's own
+programs.
+
+### Getting the client into the VM
+
+The client is a single file for Linux. Releases have `ward-linux-arm64` and `ward-linux-amd64`, with checksums, and
+`scripts/build-guest.sh` builds them. Put the one for your VM in its image as `/usr/local/bin/ward`, with mode 0755.
+It looks for the socket at `/run/host/ward.sock`, or wherever `WARD_SOCKET` says.
+
+Its exit codes are those [listed above](#scripts), where 3 means that the VM isn't allowed the variable, whether or
+not it exists, and 7 that nothing answered.
+
+### Getting the socket into the VM
+
+If your VM platform can bring a Unix socket of the host into a VM, give it the path that `allow` printed, as
+`/run/host/ward.sock` in the VM. It has to connect to the socket as your own user, make one connection to Ward for
+each in the VM, and pass on when either side closes. Ward takes a prompt down when the program in the VM stops, which
+it only learns that way. Restarting Ward needs nothing done in the VM.
+
+SSH can do it for any VM that runs an SSH server, and you don't need root there:
+
+```sh
+ssh me@vm rm -f /home/me/ward.sock            # one left by an earlier connection isn't replaced
+ssh -N -o ExitOnForwardFailure=yes -R /home/me/ward.sock:$HOME/.local/share/ward/guest/dev.sock me@vm
+```
+
+While that runs, in the VM:
+
+```sh
+WARD_SOCKET=/home/me/ward.sock ward get API_TOKEN
+```
+
+The socket can be anywhere that user can write. `/run/host` usually isn't there, and only root can make it. With
+`StreamLocalBindUnlink yes` in the VM's `sshd_config`, you can skip the first step. Only that user and root can use
+the socket in the VM.
+
+### When a VM asks too much
+
+A VM's requests wait for yours, and show one at a time. After you refuse one, Ward refuses the VM's others for a
+minute. After three in a row that nobody approved, it does for 15 minutes, then for an hour after one more, and for 4
+hours after each one from then on. Approving a read, or `ward guest allow`, clears that. `ward guest ls` shows it.
+
+A phone with notifications is told of a VM's request too. To stop a VM while you are away, revoke it over SSH:
+
+```sh
+ssh my-mac /opt/homebrew/bin/ward guest revoke dev
+```
+
+`ward lock` and refusing on the phone don't stop a VM from asking again later.
+
 ## Showing requests in another app
 
 `ward watch --since VERSION --wait 20s` prints JSON when a request comes in, or something is approved, locks or
@@ -162,7 +238,9 @@ unlocks. While an app keeps calling it, Ward leaves it to that app to show reque
 Touch ID. If nothing is watching, Ward prompts by itself.
 
 `unlocked` lists whole spaces, and `holds` single approvals. A request with `"effect": "hold"` opens only what its
-`purpose` names, for `seconds`. The comments in `Sources/WardCore/Broker.swift` say how to show them.
+`purpose` names, for `seconds`. With `"effect": "permission"` it lets a VM read something until that is revoked. In
+`holds`, `who` says which VM an approval is for, and is left out for your Mac's own programs. The comments in
+`Sources/WardCore/Broker.swift` say how to show them.
 
 ## Unlocking from a phone
 
@@ -174,6 +252,10 @@ each; see `Sources/WardCore/Phone.swift` for the format.
 - Approving a request on the phone opens only what it names. An app that doesn't know of single approvals yet says that
   the space is unlocked, then shows it as locked, without a lock button. To end the approval, use `ward lock`, or
   unlock and lock the space in the app.
+- A VM's read can be approved from a phone. If the app supports approvals for VMs, that lasts for the hour, and
+  `ward guest allow` can be approved there as well. With another app, each approval is for a single read, and
+  `ward guest allow` isn't shown. After updating the app, open it once so that Ward knows. Revoking takes the Mac, or
+  SSH.
 - If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a
   paired phone.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
@@ -182,7 +264,8 @@ If you turn on notifications in the app, Ward sends one when a request has waite
 can't ask. If you are using the app on one device, that one is notified after 5 seconds instead, and your others 20
 seconds later. A device is in use while the app is open there and you touched it or typed in the last 2 minutes.
 One notification can stand for several requests: while one waits that you were told of, others that come are not
-announced. The app lists them all.
+announced. The app lists them all. A VM's request never keeps one of your own from being announced, and is not
+announced before its 30 seconds because Touch ID can't ask.
 
 Notifications go through a
 relay at `push.nytra.io`, because Apple only accepts them from the app's developer. The relay sees your phone's

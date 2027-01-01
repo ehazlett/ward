@@ -71,6 +71,16 @@ ward run --space web -- make deploy
 
 If you use Herdr, Ward picks the space for the terminal you're in.
 
+### Virtual machines
+
+Let a VM on your Mac read single variables, each with your approval:
+
+```sh
+ward guest allow dev API_TOKEN
+```
+
+[Using Ward](docs/usage.md#virtual-machines) has the setup for the VM.
+
 ### Sync and backups
 
 ```sh
@@ -101,7 +111,7 @@ Your keys stay in `~/.local/share/ward` until you delete them.
 
 ## More
 
-- [Using Ward](docs/usage.md): spaces, scripts, sync, backups and phones
+- [Using Ward](docs/usage.md): spaces, scripts, sync, backups, VMs and phones
 - [Security](docs/security.md): how it works and what it doesn't protect against
 - [How sync works](docs/icloud-sync.md)
 
@@ -110,7 +120,9 @@ Your keys stay in `~/.local/share/ward` until you delete them.
 ```sh
 swift build -c release
 swift test --parallel
-scripts/e2e.sh
+scripts/e2e.sh              # needs Go, for the client that runs in VMs
+scripts/build-guest.sh      # that client, for Linux
+(cd guest && go vet ./... && go test ./...)
 ```
 
 `.build/release/ward install` installs your build. Sync needs the signed app, which takes a Developer ID
