@@ -102,6 +102,23 @@ struct Keyring: Codable, Equatable {
         let all = records(space), strict = Set(all.filter(\.always).map(\.name))
         return all.contains { $0.variables.contains(variable) && $0.sets(of: variable).contains(set) && !strict.isDisjoint(with: $0.sets(of: variable)) }
     }
+    /// Whether a set itself asks every time, also where it has no variables.
+    func asks(set: String, space: String) -> Bool { records(space).contains { $0.name == set && $0.always } }
+    /// Whether an SSH key asks every time, as any version of it can have it do.
+    func asks(_ key: Item) -> Bool { key.always || sync?.others.contains { $0.item.id == key.id && $0.item.always } == true }
+
+    /// Whether something is still there, in that space and set, and doesn't ask every time. Versions not
+    /// combined yet count: what any of them has is there, and what any of them has ask does.
+    func stands(_ thing: Thing) -> Bool {
+        guard space(id: thing.space) != nil else { return false }
+        switch thing {
+        case .key(let space, let id):
+            let all = (items + (sync?.others.map(\.item) ?? [])).filter { $0.kind == .ssh && $0.id == id && $0.space == space }
+            return !all.isEmpty && !all.contains(where: asks)
+        case .variable(let space, let set, let name):
+            return variables(in: set, space: space).contains(name) && !asks(name, in: set, space: space)
+        }
+    }
     var shares: Bool { items.contains { $0.also != nil } || sync?.others.contains { $0.item.also != nil } == true }
 }
 

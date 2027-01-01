@@ -56,7 +56,7 @@ Options:
   --global               Use the global space
   --set NAME             Use a named set of variables, such as prod
   --always               Ask for Touch ID on every use (with add, set and update)
-  --use-unlock           Skip the prompt while unlocked, and print no newline (with get)
+  --use-unlock           Skip the prompt while unlocked or approved, and print no newline (with get)
   --as TEXT              Say what an automation such as swamp asks for (with get)
   --json                 Print JSON (with ls, get and status)
 
@@ -203,7 +203,7 @@ func main() throws {
             print("\(gone.mac) no longer syncs. What you add or change from now on, it cannot open.")
             if !gone.problems.isEmpty { print("It may not have reached iCloud yet; Ward keeps trying: \(gone.problems.joined(separator: " "))") }
             guard !keep else { break }
-            print("It erases its keys when Ward there is next online and unlocked.\n\nIf it is lost or stolen, also remove it from your Apple Account, and replace these where they are\nused, since it had them:")
+            print("It erases its keys when Ward there is next online and something is approved or unlocked there.\n\nIf it is lost or stolen, also remove it from your Apple Account, and replace these where they are\nused, since it had them:")
             for i in r.items ?? [] { print("  \(i.space)  \(i.kind == .ssh ? "key \(i.name)" : "\(i.name): \(i.variables.joined(separator: ", "))")") }
         case let sub where sub == nil || sub == "start":
             let said = try ask(sub == nil ? .sync : .startSync).status!.sync ?? []
@@ -239,10 +239,14 @@ func main() throws {
         if args.flags.contains("--json") { return try printJSON(s) }
         print("Space     \(s.space ?? "none found here, so global; --space NAME picks one")")
         for name in s.spaces { print("\(s.unlocked[name] == nil ? "Locked  " : "Unlocked")  \(name)\(s.unlocked[name].map { "  \(time($0)) left" } ?? "")") }
+        let holds = s.holds ?? []
+        for h in holds where h.set == nil { print("Approved  \(h.what), \(time(h.seconds)) left") }
+        let sets = Dictionary(grouping: holds.filter { $0.set != nil }) { [$0.space, $0.set!, time($0.seconds)] }
+        for (k, of) in sets.sorted(by: { $0.key.lexicographicallyPrecedes($1.key) }) { print("Approved  \(k[0])/\(k[1]): \(of.map(\.name).joined(separator: ", ")), \(k[2]) left") }
         print("Devices   \(s.devices.joined(separator: ", "))")
         if s.copies != "ok" { print("Copies    \(s.copies)") }
         if let sync = s.sync { (sync.isEmpty ? ["ok"] : sync).forEach { print("Sync      \($0)") } }
-        if let update = s.update { print("Update    \(update) starts once Ward is locked. To do that now: ward lock") }
+        if let update = s.update { print("Update    \(update) starts once nothing is unlocked or approved. To do that now: ward lock") }
         for p in try ask(.pending).pending ?? [] { print("Waiting   \(p.id)  \(p.caller.who): \(p.purpose)") }
     case "watch": // For Herdr: what waits and what is open, once it differs from --since.
         try printJSON(ask(.watch) { $0.since = args.options["--since"].flatMap(Int.init); $0.seconds = args.seconds("--wait") }.watched!)
@@ -287,12 +291,16 @@ func main() throws {
             let here = items.filter { $0.space == space }.sorted { ($0.kind == .ssh ? 0 : 1, $0.name) < ($1.kind == .ssh ? 0 : 1, $1.name) }
             let wide = here.flatMap { $0.kind == .ssh ? [$0.name.count] : $0.variables.map(\.count) }.max() ?? 0
             for i in here {
-                let note = i.always ? "  always asks" : ""
+                func note(_ name: String) -> String {
+                    if i.always { return "  always asks" }
+                    let set = i.kind == .ssh ? nil : i.name
+                    return status.holds?.first { $0.space == space && $0.set == set && $0.name == name }.map { "  approved, \(time($0.seconds)) left" } ?? ""
+                }
                 func row(_ kind: String, _ name: String, _ rest: String) {
                     print("  \(kind)  \((name.padding(toLength: max(wide, name.count), withPad: " ", startingAt: 0) + rest))")
                 }
-                if i.kind == .ssh { row("key", i.name, "  \(i.type ?? "") \(i.fingerprint ?? "")\(note)") }
-                else { for v in i.variables { row("var", v, "\(i.name == "default" ? "" : "  set \(i.name)")\(note)") } }
+                if i.kind == .ssh { row("key", i.name, "  \(i.type ?? "") \(i.fingerprint ?? "")\(note(i.name))") }
+                else { for v in i.variables { row("var", v, "\(i.name == "default" ? "" : "  set \(i.name)")\(note(v))") } }
             }
         }
     case "add":
@@ -341,20 +349,20 @@ func main() throws {
             let items = try ask(.move) { ($0.names, $0.intoSet, $0.outOfSet, $0.set, $0.always) = (names, set, out, args.options["--from"], on ? true : off ? false : nil) }.items!
             let what = names.joined(separator: ", ")
             if let out { print("Took \(what) out of \(items[0].space)/\(out). Now in: \(items.map(\.name).joined(separator: ", "))") }
-            else { print("Put \(what) in \(items[0].space)/\(items[0].name), which asks \(items[0].always ? "every time" : "only while \(items[0].space) is locked").") }
+            else { print("Put \(what) in \(items[0].space)/\(items[0].name), which \(items[0].always ? "asks every time" : "doesn't ask every time").") }
             break
         }
         guard args.words.count <= (set == nil ? 2 : 1) else { fail("Give one key's name, or --set and a set's.", 2) }
         guard on != off else { fail("Say --always or --no-always, as in: ward update \(name ?? "--set \(set!)") --always", 2) }
         let i = try ask(.update) { $0.name = name; $0.always = on }.items![0]
         if off, i.always { print("That is off for \(i.space)/\(i.name), but it still asks every time: something in it is in a set that does."); break }
-        print("\(i.space)/\(i.name) \(i.always ? "asks every time" : "asks only while \(i.space) is locked").")
+        print("\(i.space)/\(i.name) \(i.always ? "asks every time" : "doesn't ask every time").")
     case "mv":
         let names = Array(args.words.dropFirst()), on = args.flags.contains("--always"), off = args.flags.contains("--no-always")
         guard let to = args.options["--to"], !names.isEmpty || args.options["--set"] != nil else { fail("Say what to move and where, as in: ward mv API_TOKEN --to web", 2) }
         guard !(on && off) else { fail("Say --always or --no-always, not both.", 2) }
         for i in try ask(.move, { ($0.names, $0.to, $0.always) = (names, to, on ? true : off ? false : nil) }).items! {
-            print("Moved to \(i.space)/\(i.name), which asks \(i.always ? "every time" : "only while \(i.space) is locked").")
+            print("Moved to \(i.space)/\(i.name), which \(i.always ? "asks every time" : "doesn't ask every time").")
         }
     case "rename":
         let name = args.word(1, "The key's name"), new = args.word(2, "Its new name")

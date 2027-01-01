@@ -122,7 +122,7 @@ public enum Ward {
             source.resume()
             stops.append(source)
         }
-        // Homebrew only replaces the app. The new one is started while nothing is unlocked, so that an
+        // Homebrew only replaces the app. The new one is started while nothing is unlocked or approved, so that an
         // update locks nobody out of what they are doing.
         let updates = DispatchSource.makeTimerSource(queue: .global())
         if whenReady, let installed = Installed() {

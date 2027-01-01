@@ -594,7 +594,7 @@ final class SyncTests: XCTestCase {
 
         var ended = false
         b.broker.onErase = { ended = true }
-        XCTAssertTrue(b.sync().first?.contains("erased when it is next unlocked") == true)
+        XCTAssertTrue(b.sync().first?.contains("erased the next time something is approved or unlocked here") == true)
         XCTAssertTrue(b.home.exists); XCTAssertFalse(ended)
         try b.restart(); b.broker.onErase = { ended = true }
         XCTAssertThrowsError(try b.get()) { XCTAssertTrue("\($0)".contains("erased")) }

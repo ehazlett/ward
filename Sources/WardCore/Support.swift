@@ -45,6 +45,11 @@ public func plain(_ text: String, max: Int = 160) -> String {
     return s.count > max ? String(s.prefix(max - 1)) + "…" : s
 }
 
+/// The same for a command, which is shown last and in quotes: none of its own can end them.
+func quotable(_ command: String, max: Int) -> String {
+    String(plain(command, max: max).map { "\"\u{201C}\u{201D}\u{201E}\u{201F}\u{2018}\u{2019}\u{201A}\u{201B}\u{00AB}\u{00BB}\u{2033}\u{FF02}".contains($0) ? "'" : $0 })
+}
+
 /// Reads the SSH wire format (RFC 4251).
 struct WireReader {
     private var rest: Data.SubSequence

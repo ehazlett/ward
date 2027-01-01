@@ -58,6 +58,10 @@ public enum Phone {
         public var spaces: [String]
         /// Whether this Mac can tell phones that something waits. Older Wards leave it out.
         public var push: Bool?
+        /// The approvals that last, each for one key or variable, for a paired phone. Their spaces are not
+        /// among `unlocked`; locking them ends these. Older Wards leave it out. `Hold` and
+        /// `Pending.effect` say how to read what is not known.
+        public var holds: [Hold]?
     }
 
     /// One unlock put to the phone. It opens the spaces' keys and seals them for `key`, which the
