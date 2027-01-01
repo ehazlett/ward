@@ -426,6 +426,33 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(b.broker.syncs); XCTAssertEqual(try b.get(), ["A": "a", "B": "b"])
     }
 
+    /// The same when a sign-in combines them. On a Mac that still syncs, that is published at once.
+    func testASignInThatCombinesTellsTheOthersUnlessThisMacWasTakenOut() throws {
+        for out in [false, true] {
+            cloud.all = [:]
+            let (a, b) = try two()
+            try addKey(a, "k", key()); b.sync()
+            let pub = a.broker.items.first { $0.item.kind == .ssh }!.item.publicKey!
+            cloud.down = true
+            try a.set(["A": "a"]); try b.set(["B": "b"])
+            b.lock()
+            try sign(b, pub)
+            cloud.down = false
+            a.sync(); b.sync()
+            if out { _ = try a.broker.removeMac("b", keep: true, for: a.who); _ = a.broker.whenSynced(); b.sync() }
+            XCTAssertEqual(try b.home.load().sync!.leaving != nil, out)
+            XCTAssertEqual(try b.home.load().sync!.others.count, 1)
+            let fetches = cloud.fetches
+            try asks(b, 0) { try sign(b, pub) }
+            Thread.sleep(forTimeInterval: 0.3); _ = b.broker.whenSynced()
+            XCTAssertEqual(try b.home.load().sync!.others.count, 0)
+            XCTAssertEqual(cloud.fetches, fetches + (out ? 0 : 1))
+            if out { continue }
+            let ids = try snapshot("b").items.map(\.item.id)
+            XCTAssertEqual(ids.count, Set(ids).count) // One version of the set, not two.
+        }
+    }
+
     /// The same with more than one waiting: neither the one that gets the yes nor another goes on.
     func testVariablesThatChangeWhileSeveralAskAreNotGiven() throws {
         let (a, b) = try two()
