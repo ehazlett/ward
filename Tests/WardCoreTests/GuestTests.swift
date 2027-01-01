@@ -166,6 +166,15 @@ final class GuestTests: XCTestCase {
         XCTAssertEqual(p.rest(), value("1")); XCTAssertEqual(b.holds, [])
         approver.answer = {}
         try asks(1) { XCTAssertEqual(try get("A"), value("1")) }
+        // So it is when an allow was approved while the read waited for its turn.
+        reset(b); approver.answer = { gate.wait() }
+        let allowing = waiting(b) { try self.allow(b, "dev", "C") }; soon { self.approver.reasons.count == 1 }
+        let (q, _) = try asking(b, "A")
+        gate.signal(); try allowing()
+        soon { self.approver.reasons.count == 2 }; gate.signal()
+        XCTAssertEqual(q.rest(), value("1")); XCTAssertEqual(b.holds, [])
+        approver.answer = {}
+        try asks(1) { for _ in 0..<2 { XCTAssertEqual(try get("A"), value("1")) } }
         // None outlasts Ward.
         let c = try broker(unlock: 1)
         try asks(1) { XCTAssertEqual(try get("A"), value("1")); usleep(600_000); XCTAssertEqual(try get("A"), value("1")) }
@@ -587,6 +596,22 @@ final class GuestTests: XCTestCase {
         XCTAssertEqual(try get("A"), value("1")); XCTAssertEqual(b.guestList.map(\.name), ["dev"])
         try allow(b, "dev", "C")
         XCTAssertEqual((try file()["guests"] as! [String: Any]).keys.sorted(), ["dev"])
+    }
+
+    /// Its space had a key that cannot be opened here, which may be the one a line was made with.
+    func testALineThatCannotBeProvedGivesNothing() throws {
+        try ready(try broker())
+        var ring = try home.load()
+        let i = try XCTUnwrap(ring.spaces.firstIndex { $0.name == "global" })
+        ring.spaces[i].former = ["gone": Former(sealed: ["another": Data(repeating: 1, count: 60)])]
+        try home.save(ring)
+        try edit { $0["dev"]![1]["tag"] = Data(repeating: 1, count: 32).base64EncodedString() }
+        let b = try broker()
+        for _ in 0..<2 { XCTAssertEqual(try get("B"), problem(.unavailable)) }
+        XCTAssertEqual(try get("A"), value("1"))
+        _ = try b.unlock(nil, seconds: nil, for: outside)
+        XCTAssertEqual(try get("B"), problem(.unavailable))
+        XCTAssertEqual(b.guestList[0].permissions.map(\.state), [.ok, .notChecked])
     }
 
     func testLinesThatCannotBeRightAreLeftOut() throws {
