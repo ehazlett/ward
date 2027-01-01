@@ -917,6 +917,56 @@ final class GuestTests: XCTestCase {
         }
     }
 
+    /// It counts with refusals and not past a yes, and is that VM's alone.
+    func testAPromptThatTouchIDEndedIsOnlyTheVMs() throws {
+        let b = try broker { $0.guests.refused = 0.05 }
+        try ready(b); try allow(b, "ci", "A"); reset(b)
+        func paused(_ vm: String = "dev") -> Double? { b.guestList.first { $0.name == vm }!.paused }
+        func ended(_ line: UInt = #line) throws {
+            approver.answer = { throw Unavailable("Touch ID: ended.", wasUp: true) }
+            try asks(1, line) { XCTAssertEqual(try get("A"), problem(.cannotAsk), line: line) }
+        }
+        try ended(); try ended()
+        approver.answer = {}
+        try asks(1) { XCTAssertEqual(try get("A"), value("1")) }
+        reset(b)
+        try ended(); XCTAssertNil(paused())
+        approver.answer = { throw Refusal() }
+        XCTAssertEqual(try get("A"), problem(.refused)); usleep(100_000)
+        // The person's own are neither counted nor held up.
+        approver.answer = { throw Unavailable("Touch ID: ended.", wasUp: true) }
+        for _ in 0..<4 { try asks(1) { XCTAssertThrowsError(try own(b, "A")) { XCTAssertEqual($0 as? WardError, WardError("Touch ID: ended.", .cannotAsk)) } } }
+        XCTAssertNil(paused())
+        try ended(); XCTAssertEqual(try XCTUnwrap(paused()), 900, accuracy: 5)
+        approver.answer = {}
+        XCTAssertNil(paused("ci")); try asks(1) { XCTAssertEqual(try get("A", "ci"), value("1")) }
+        try asks(1) { try own(b, "A") }
+        try asks(0) { XCTAssertEqual(try get("A"), problem(.refused)) }
+    }
+
+    /// With a phone that may answer, the request goes on waiting for it, and counts once however often this Mac tries.
+    func testAPromptThatTouchIDEndedWaitsForAPhone() throws {
+        let b = try broker(), phone = FakePhone()
+        try ready(b); try phone.pair(b); reset(b)
+        let before = events(b, "failed").count, lock = NSLock()
+        var tries = 0
+        approver.answer = { let first = lock.withLock { tries += 1; return tries % 2 == 1 }; throw Unavailable("Touch ID: ended.", wasUp: first) }
+        func left() throws {
+            lock.withLock { tries = 0 }
+            let (p, id) = try asking(b, "A")
+            soon { lock.withLock { tries } >= 2 }
+            p.close(); soon { !b.pending.contains { $0.id == id } }; usleep(50_000)
+        }
+        try left(); try left(); XCTAssertNil(b.guestList[0].paused)
+        let (p, id) = try asking(b, "A")
+        soon { lock.withLock { tries } >= 2 }
+        try phone.unlock(b, request: id)
+        XCTAssertEqual(p.rest(), value("1")); reset(b)
+        for _ in 0..<3 { XCTAssertNil(b.guestList[0].paused); try left() }
+        XCTAssertEqual(try XCTUnwrap(b.guestList[0].paused), 900, accuracy: 5)
+        XCTAssertEqual(events(b, "failed").count - before, 5)
+    }
+
     func testWhatTouchIDsFailuresMean() {
         func wasUp(_ code: LAError.Code, _ couldAsk: Bool) -> Bool? { (TouchApprover.meaning(of: LAError(code), couldAsk: couldAsk) as? Unavailable)?.wasUp }
         for code in [LAError.Code.systemCancel, .biometryLockout, .biometryNotAvailable, .biometryDisconnected] {
