@@ -44,6 +44,10 @@ encoded, and is safe. `testAKeyringFromBeforeOpensAndCanSync` proves it with a k
   Mac, and a Lamport stamp for each field and variable. Clocks differ between Macs, so times are not used.
 - `keyring.json` becomes version 2 when a Mac starts to sync, so an older Ward refuses it. Until then it
   stays 1. A snapshot from a newer Ward is left alone, and `ward status` says so.
+- **Single approvals** open one key or variable, and not its space. An exchange uses their keys to check whether a
+  removal of this Mac is genuine, and for nothing else: it lets no Mac in, combines nothing and doesn't leave by
+  them. Using what was approved combines changes with its space's key, in a copy that isn't kept while another change is
+  being made.
 - The broker never rereads `keyring.json`. A merge goes through it, under `writing`, and ends in `commit`.
 
 | Two Macs, apart | What comes of it |
@@ -55,8 +59,8 @@ encoded, and is safe. `testAKeyringFromBeforeOpensAndCanSync` proves it with a k
 | make the same space | one space, with the items of both |
 | add keys of one name | both stay, one as `name-` and part of its id. The same key becomes one |
 
-What needs a secret (the last two, and two changes to one item) is combined once the space is open.
-Until then both Macs use the same version, and one that always asks if either does.
+What needs a secret (the last two, and two changes to one item) is combined once the space is open, or
+something in it is used. Until then both Macs use the same version, and one that always asks if either does.
 
 An old snapshot, an altered or damaged one and one from another keyring are refused and reported. A
 missing one changes nothing.
@@ -67,8 +71,10 @@ missing one changes nothing.
   before is kept under the new one (`former`), for what a Mac that had not heard yet still sealed with it.
   The greater generation holds; of two made at once, the greater `check`, and the other is kept in `former`
   with its wraps until a Mac opens both. Copies of the keyring under older keys are deleted.
-- The Mac learns of it from a signed `Removal` in another's snapshot. It acts only once open, on proof made
-  with the keys it had: signing takes no finger, so a program on one Mac could else erase another.
+- The Mac learns of it from a signed `Removal` in another's snapshot. It acts only once something is approved
+  or unlocked, on proof made with the keys it had: signing takes no finger, so a
+  program on one Mac could else erase another.
+- To erase, one approval is enough. A Mac that keeps its keys finishes leaving once the global space is unlocked.
 - Erasing is a request: a Mac that stays offline, or whose Ward was tampered with, keeps what it had. The
   SSH keys it could open should be replaced where they are used.
 - The last Mac cannot be erased. A Mac that is out stops counting at once, though the list of devices keeps

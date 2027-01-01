@@ -20,7 +20,7 @@ cask "ward" do
     To start Ward now and at each login:
       ward install
 
-    After an upgrade the new version starts by itself, once Ward is locked.
+    After an upgrade the new version starts by itself, once nothing is unlocked or approved.
     Before removing this cask, run:
       ward uninstall
   EOS

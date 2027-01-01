@@ -15,6 +15,25 @@ When you name a space other than the one you're in, Ward asks for Touch ID every
 With Herdr, Ward uses the space of the terminal you're in, plus `global`. If a variable is in both, the
 space's value is used. Git worktrees use their repository's space. Without Herdr, you're in `global`.
 
+## When Ward asks
+
+| You run | One approval covers |
+| --- | --- |
+| `ssh`, `git` | that SSH key, for an hour |
+| `ward get NAME --use-unlock` | that variable of that set, for an hour |
+| `ward run`, `ward get --use-unlock` | the variables in the set at that moment, for an hour |
+| `ward add`, `ward set`, `ward update --always` | that one change |
+| `ward unlock` | everything in the space and in `global`, for an hour |
+| `ward get`, and anything that removes, moves, renames or pairs | that one time |
+
+During that hour, any of your programs can use what you approved. Ward doesn't ask for what an unlock covers, except
+for the last row, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
+`ward run` ask again.
+
+To approve several things at once, use a whole set with `ward run` or `ward get --json --use-unlock`, or open everything
+with `ward unlock`, such as before adding many keys. `ward status` and `ward ls` show what is approved and for how long,
+and `ward lock` ends it.
+
 ## Sets
 
 A set is a separate group of variables within a space. You only get it by name:
@@ -50,7 +69,7 @@ space always ask for Touch ID.
 
 ## Asking every time
 
-Add `--always` to be asked on every use, even while the space is unlocked:
+Add `--always` to be asked on every use, even while the space is unlocked or the same thing was just approved:
 
 ```sh
 ward add ~/.ssh/id_ed25519 prod --always
@@ -84,7 +103,7 @@ To remove a Mac, use its name from `ward status`:
 
 ```sh
 ward sync remove laptop --keep        # stops syncing, keeps its keys
-ward sync remove laptop --erase       # deletes its keys next time it's online and unlocked
+ward sync remove laptop --erase       # deletes its keys once online and something is approved or unlocked there
 ```
 
 Removing a Mac changes the encryption keys, so it can't read anything you add later. It may still have what it
@@ -97,7 +116,7 @@ Sync only works in the signed app that Homebrew installs.
 
 ```sh
 ward ls NAME --global --set default                  # check that a variable exists; never asks
-ward get NAME --global --set default --use-unlock    # print the value; asks only while locked
+ward get NAME --global --set default --use-unlock    # print the value; asks unless it is approved or unlocked
 ward get --global --set default --use-unlock --json  # print the whole set as {"NAME": "value"}
 ward ls --json                                       # list everything, without values
 ```
@@ -107,8 +126,10 @@ Pass the space and set explicitly so your script works the same from any termina
 - `--as TEXT` names what an automation asks for, such as `--as "Nightly build"`. Prompts, notifications and the log
   then show that in place of "swamp". Ward ignores it from other programs, and when a coding agent is behind it.
 - `get` asks for Touch ID on every call unless you add `--use-unlock`. That also drops the trailing newline.
-- Sets marked `--always` and spaces you aren't in ask on every call regardless. Read the whole set with `--json`
-  to be asked once.
+- With `--use-unlock`, each variable asks once in an hour. To be asked once for all of them, read the whole set with
+  `--json`, or run `ward unlock` first. If nobody is there to answer, the call fails.
+- Sets marked `--always` and spaces you aren't in ask on every call regardless. Reading the whole set at once helps
+  there as well.
 - Without `--set`, `ls NAME` looks through SSH keys and every set.
 
 `ls --json` returns a list. Variables look like this, where `name` is the set:
@@ -136,9 +157,12 @@ Only 3 means the variable doesn't exist. `ward run` exits with your command's co
 
 ## Showing requests in another app
 
-`ward watch --since VERSION --wait 20s` prints JSON when a request comes in or something locks or unlocks. While
-an app keeps calling it, Ward leaves it to that app to show requests, and `ward approve ID` brings up Touch ID.
-If nothing is watching, Ward prompts by itself.
+`ward watch --since VERSION --wait 20s` prints JSON when a request comes in, or something is approved, locks or
+unlocks. While an app keeps calling it, Ward leaves it to that app to show requests, and `ward approve ID` brings up
+Touch ID. If nothing is watching, Ward prompts by itself.
+
+`unlocked` lists whole spaces, and `holds` single approvals. A request with `"effect": "hold"` opens only what its
+`purpose` names, for `seconds`. The comments in `Sources/WardCore/Broker.swift` say how to show them.
 
 ## Unlocking from a phone
 
@@ -146,7 +170,10 @@ A phone app can unlock Ward and answer requests by running `ward mobile` over SS
 each; see `Sources/WardCore/Phone.swift` for the format.
 
 - Pairing needs Touch ID on your Mac, where you check that the code matches the one on your phone.
-- Your Mac and phone can both show a request. The first answer counts.
+- Your Mac and phone can both show a request. The first answer counts, and opens the same from either.
+- Approving a request on the phone opens only what it names. An app that doesn't know of single approvals yet says that
+  the space is unlocked, then shows it as locked, without a lock button. To end the approval, use `ward lock`, or
+  unlock and lock the space in the app.
 - If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a
   paired phone.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
@@ -154,6 +181,8 @@ each; see `Sources/WardCore/Phone.swift` for the format.
 If you turn on notifications in the app, Ward sends one when a request has waited 30 seconds, or at once when Touch ID
 can't ask. If you are using the app on one device, that one is notified after 5 seconds instead, and your others 20
 seconds later. A device is in use while the app is open there and you touched it or typed in the last 2 minutes.
+One notification can stand for several requests: while one waits that you were told of, others that come are not
+announced. The app lists them all.
 
 Notifications go through a
 relay at `push.nytra.io`, because Apple only accepts them from the app's developer. The relay sees your phone's
