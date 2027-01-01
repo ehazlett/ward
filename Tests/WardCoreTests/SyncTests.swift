@@ -8,7 +8,9 @@ final class MemoryCloud: Cloud {
     private var files: [String: Data] = [:]
     var all: [String: Data] { get { lock.withLock { files } } set { lock.withLock { files = newValue } } }
     var down = false, delay = 0.0
-    func fetch() throws -> [String: Data] { Thread.sleep(forTimeInterval: delay); if down { throw WardError("iCloud cannot be reached.") }; return all }
+    private var _fetches = 0
+    var fetches: Int { lock.withLock { _fetches } }
+    func fetch() throws -> [String: Data] { lock.withLock { _fetches += 1 }; Thread.sleep(forTimeInterval: delay); if down { throw WardError("iCloud cannot be reached.") }; return all }
     func put(_ name: String, _ data: Data) throws { if down { throw WardError("iCloud cannot be reached.") }; lock.withLock { files[name] = data } }
     func remove(_ names: [String]) throws { if down { throw WardError("iCloud cannot be reached.") }; lock.withLock { names.forEach { files[$0] = nil } } }
 }
@@ -111,6 +113,316 @@ final class SyncTests: XCTestCase {
         // At once into two different sets: it is in one place or in both, and the same on both.
         try shift(a, "C", .into("x")); try shift(b, "C", .into("y")); try same()
         XCTAssertEqual(try a.get(set: "cs"), ["C": "3"])
+    }
+
+    // MARK: approvals of one key or variable
+
+    /// A program in a space, for which it is not another's.
+    func within(_ space: String) -> Caller { Caller(pid: 0, command: "test", space: space, candidates: [space]) }
+    /// A read with an unlock or an approval, and how often it asked.
+    func read(_ m: Mac, _ one: String? = nil, _ set: String = "default", for who: Caller? = nil) throws -> [String: String] {
+        try m.broker.variables(set: set, in: nil, for: who ?? m.who, purpose: "x", one: one)
+    }
+    func sign(_ m: Mac, _ key: Data) throws { _ = try m.broker.sign(Data("x".utf8), with: key, flags: 0, for: m.who) }
+    func asks(_ m: Mac, _ n: Int, _ line: UInt = #line, _ body: () throws -> Void) rethrows {
+        let before = m.approver.reasons.count
+        try body()
+        XCTAssertEqual(m.approver.reasons.count - before, n, line: line)
+    }
+    /// Runs it on another thread, and returns once it waits, with a way to its result.
+    func waiting<T>(_ m: Mac, _ work: @escaping () throws -> T) -> () throws -> T {
+        var result: Result<T, Error>?
+        let done = DispatchSemaphore(value: 0), before = m.broker.pending.count
+        Thread.detachNewThread { result = Result(catching: work); done.signal() }
+        for _ in 0..<300 where m.broker.pending.count <= before { Thread.sleep(forTimeInterval: 0.01) }
+        return { guard done.wait(timeout: .now() + 10) == .success else { throw WardError("It still waits.") }; return try result!.get() }
+    }
+    func isMeanwhile(_ body: @autoclosure () throws -> Void, _ name: String = "", _ line: UInt = #line) {
+        XCTAssertThrowsError(try body(), name, line: line) { XCTAssertEqual($0 as? WardError, Broker.changedSince, name, line: line) }
+    }
+
+    /// What another Mac does to variables while the person here is asked.
+    func testWhatChangesWhileAPersonIsAskedIsNotGiven() throws {
+        let (a, b) = try two()
+        try a.set(["V": "1"], set: "one"); b.sync()
+        func shift(_ n: String, _ how: Broker.Shift, always: Bool? = nil) throws { _ = try a.broker.shift([n], in: nil, of: ["global"], how, always: always, for: a.who); _ = a.broker.whenSynced() }
+        func always(_ on: Bool, _ set: String = "default") throws { _ = try a.broker.setAlways(on, name: set, kind: .env, space: "global", for: a.who); _ = a.broker.whenSynced() }
+        func remove(_ n: String) throws { try a.broker.removeVariable(n, set: "default", space: "global", for: a.who); _ = a.broker.whenSynced() }
+        // The change, whether the approval of what the person saw may stay, and how it is undone.
+        let changes: [(String, set: String, stays: Bool, () throws -> Void, () throws -> Void)] = [
+            ("added", "default", true, { try a.set(["N": "1"]) }, { try remove("N") }),
+            ("always", "default", false, { try always(true) }, { try always(false) }),
+            ("removed", "default", false, { try remove("A") }, { try a.set(["A": "1"]) }),
+            ("out of the set", "default", false, { try shift("A", .into("s")) }, { try shift("A", .outOf("s")) }),
+            ("also in a strict set", "one", false, { try shift("V", .into("strict"), always: true) }, { try shift("V", .outOf("strict")) }),
+        ]
+        for (name, set, stays, change, undo) in changes {
+            for undone in [false, true] {
+                b.lock(); b.sync()
+                var left = true
+                let done = DispatchSemaphore(value: 0) // The request fails at the first change, before the rest is done.
+                b.approver.answer = {
+                    guard left else { return }
+                    left = false
+                    defer { done.signal() }
+                    try change(); b.sync()
+                    if undone { try undo(); b.sync() }
+                }
+                // Gone again before the yes, what was added is not missed.
+                if stays, undone { XCTAssertEqual(try read(b, nil, set), ["A": "1", "B": "1"]) }
+                else { isMeanwhile(_ = try read(b, nil, set), "\(name), undone: \(undone)") }
+                XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+                b.approver.answer = {}
+                XCTAssertEqual(b.broker.holds.isEmpty, !stays, name)
+                if !stays || !undone { try asks(b, 1) { _ = try read(b, nil, set) } }
+                if !undone { try undo() }
+            }
+        }
+        // For once is checked against what was shown too.
+        b.lock(); b.sync()
+        b.approver.answer = { b.approver.answer = {}; try a.set(["N": "1"]); b.sync() }
+        isMeanwhile(_ = try b.broker.variables(set: "default", in: nil, for: b.who, purpose: "x", once: true))
+    }
+
+    func testAKeyThatChangesWhileAPersonIsAskedIsNotUsed() throws {
+        let (a, b) = try two(), wire = try key()
+        try addKey(a, "k", wire); b.sync()
+        let pub = a.broker.items.first { $0.item.kind == .ssh }!.item.publicKey!
+        let phone = WardTests.FakePhone(); try phone.pair(b.broker); try b.openAll(); a.sync()
+        func always(_ on: Bool) throws { _ = try a.broker.setAlways(on, name: "k", kind: .ssh, space: "global", for: a.who); _ = a.broker.whenSynced() }
+        let changes: [(String, () throws -> Void, () throws -> Void)] = [
+            ("always", { try always(true) }, { try always(false) }),
+            ("removed", { try a.broker.remove("k", kind: .ssh, space: "global", for: a.who); _ = a.broker.whenSynced() }, { try self.addKey(a, "k", wire) }),
+        ]
+        for (name, change, undo) in changes {
+            for undone in [false, true] {
+                for way in ["here", "phone", "unlock"] {
+                    let why = "\(name), undone: \(undone), \(way)"
+                    b.lock(); b.sync()
+                    let gate = DispatchSemaphore(value: 0)
+                    b.approver.answer = { gate.wait() }
+                    let one = waiting(b) { try self.sign(b, pub) }, two = waiting(b) { try self.sign(b, pub) }, id = b.broker.pending[0].id
+                    let offer = try phone.ask(b.broker, .offer) { $0.request = way == "phone" ? id : nil }.offer!, sealed = try phone.seal(offer)
+                    try change(); b.sync()
+                    if undone { try undo(); b.sync() }
+                    if way == "here" { gate.signal() }
+                    else if way == "phone" { XCTAssertThrowsError(try phone.ask(b.broker, .release) { $0.offer = offer.id; $0.sealed = sealed }, why); gate.signal() }
+                    else { _ = try phone.ask(b.broker, .release) { $0.offer = offer.id; $0.sealed = sealed }; gate.signal() }
+                    isMeanwhile(try one(), why); isMeanwhile(try two(), why)
+                    b.approver.answer = {}
+                    XCTAssertEqual(b.broker.holds, [], why)
+                    if !undone { try undo(); b.sync() }
+                    b.lock()
+                    try asks(b, 1) { try sign(b, pub); try sign(b, pub) }
+                    // And one that lasts ends with the change, for good.
+                    try change(); b.sync(); XCTAssertEqual(b.broker.holds, [], why)
+                    try undo(); b.sync(); try asks(b, 1) { try sign(b, pub) }
+                }
+            }
+        }
+    }
+
+    func testAnApprovalEndsWithAnotherMacsChange() throws {
+        let (a, b) = try two()
+        b.lock()
+        _ = try read(b, "A"); _ = try read(b, "B")
+        try a.broker.removeVariable("A", set: "default", space: "global", for: a.who); _ = a.broker.whenSynced(); b.sync()
+        XCTAssertEqual(b.broker.holds.map(\.what), ["global/default/B"])
+        try a.set(["A": "1", "B": "new"]); b.sync()
+        try asks(b, 0) { XCTAssertEqual(try read(b, "B"), ["B": "new"]) }
+        try asks(b, 1) { XCTAssertEqual(try read(b, "A"), ["A": "1"]) }
+        // The space gets another key when a Mac is taken out.
+        let c = try Mac("c", cloud, code: &code)
+        try settle(a, b, c); b.lock()
+        _ = try read(b); XCTAssertFalse(b.broker.holds.isEmpty)
+        _ = try a.broker.removeMac("c", keep: false, for: a.who); _ = a.broker.whenSynced(); b.sync()
+        XCTAssertEqual(b.broker.holds, [])
+        try asks(b, 1) { XCTAssertEqual(try read(b), ["A": "1", "B": "new"]); _ = try read(b) }
+    }
+
+    /// Both make a space of one name. `first` is the Mac whose one stays.
+    func apart(_ a: Mac, _ b: Mac) throws -> (first: Mac, second: Mac) {
+        cloud.down = true
+        try a.set(["X": "1"], "sylo", set: "made"); try b.set(["X": "1"], "sylo", set: "made")
+        let ids = try [a, b].map { try $0.home.load().space(named: "sylo")!.id }
+        return ids[0] < ids[1] ? (a, b) : (b, a)
+    }
+
+    func testASpaceMadeTwiceIsReadAsOneAndItsApprovalsEnd() throws {
+        let (a, b) = try two(), (first, second) = try apart(a, b), who = within("sylo")
+        try first.set(["A": "first", "S": "same"], "sylo"); try second.set(["B": "second", "S": "same"], "sylo")
+        cloud.down = false
+        for m in [a, b, a] { m.lock(); m.sync() }
+        let all = ["A": "first", "B": "second", "S": "same"]
+        XCTAssertEqual(try read(a, nil, for: who).filter { all[$0.key] != nil }, all)
+        XCTAssertEqual(a.broker.holds.filter { $0.space == "sylo" }.map(\.name), ["A", "S"]) // What was moved asks once more.
+        try asks(a, 1) { for _ in 0..<2 { XCTAssertEqual(try read(a, nil, for: who).filter { all[$0.key] != nil }, all) } }
+        // One that both have: that of the space that stays is still approved.
+        try asks(b, 1) { for _ in 0..<2 { XCTAssertEqual(try read(b, "S", for: who), ["S": "same"]) } }
+    }
+
+    /// The space is open and not one yet, and only one of the two has the set.
+    func testASetMovedByItsReadIsGiven() throws {
+        for stays in [true, false] {
+            for online in [true, false] {
+                cloud.all = [:]; cloud.down = false
+                let (a, b) = try two(), (first, second) = try apart(a, b), who = within("sylo")
+                try (stays ? first : second).set(["ONLY": "1"], "sylo", set: "only")
+                cloud.down = false
+                for m in [a, b, a] { m.lock(); m.sync() }
+                for m in [a, b] {
+                    cloud.down = !online
+                    _ = try m.broker.unlock("sylo", seconds: 60, for: who)
+                    try asks(m, 0) { XCTAssertEqual(try read(m, nil, "only", for: who), ["ONLY": "1"], "stays: \(stays), online: \(online)") }
+                    XCTAssertEqual(try read(m, "ONLY", "only", for: who), ["ONLY": "1"])
+                    _ = m.broker.whenSynced()
+                    cloud.down = false
+                }
+            }
+        }
+    }
+
+    /// Each then gives the spaces another key, and one of the two loses, with what is sealed with it.
+    func testAKeyStillOpensAfterTwoTakeAMacOutAtOnce() throws {
+        let (a, b) = try two(), c = try Mac("c", cloud, code: &code)
+        try addKey(a, "k", key())
+        try settle(a, b, c)
+        let pub = a.broker.items.first { $0.item.kind == .ssh }!.item.publicKey!
+        cloud.down = true
+        _ = try a.broker.removeMac("b", keep: false, for: a.who); _ = try c.broker.removeMac("b", keep: false, for: c.who)
+        a.lock(); c.lock()
+        cloud.down = false
+        for m in [a, c, a, c] { m.sync() }
+        for m in [a, c] {
+            try asks(m, 1) { for _ in 0..<4 { XCTAssertNoThrow(try sign(m, pub), m.approver.device.id); m.sync() } }
+            XCTAssertEqual(m.broker.unlocked, [:])
+        }
+    }
+
+    /// As with a yes that brought too few keys, or a record that was changed.
+    func testAnApprovalThatOpensNothingEnds() throws {
+        let (a, b) = try two()
+        try addKey(a, "k", key()); b.sync()
+        let pub = a.broker.items.first { $0.item.kind == .ssh }!.item.publicKey!
+        var ring = try a.home.load()
+        for i in ring.items.indices { ring.items[i].sealed[20] ^= 1 }
+        try a.home.save(ring); try a.restart()
+        for _ in 0..<2 {
+            try asks(a, 1) { XCTAssertThrowsError(try sign(a, pub)) }
+            try asks(a, 1) { XCTAssertThrowsError(try read(a, "A")) }
+        }
+        XCTAssertEqual(a.broker.holds, [])
+    }
+
+    func testAReadHasTheValueThatCountsWhileAChangeWaits() throws {
+        let (a, b) = try two()
+        cloud.down = true
+        try a.set(["A": "a"]); try b.set(["B": "fromB"])
+        a.lock()
+        _ = try read(a) // Approved before the other's change is known.
+        cloud.down = false
+        b.sync(); a.sync()
+        let changes: [() throws -> Void] = [{ try a.set(["A": "2"]) }, { try a.broker.removeVariable("A", set: "default", space: "global", for: a.who) }]
+        for change in changes {
+            let gate = DispatchSemaphore(value: 0)
+            a.approver.answer = { gate.wait(); throw Refusal() }
+            let before = try a.home.load(), answer = waiting(a, change)
+            XCTAssertEqual(before.sync!.others.count, 1)
+            try asks(a, 0) { XCTAssertEqual(try read(a), ["A": "a", "B": "fromB"]) }
+            XCTAssertEqual(try a.home.load(), before, "nothing is stored")
+            gate.signal()
+            XCTAssertThrowsError(try answer())
+        }
+        a.approver.answer = {}
+        try asks(a, 0) { XCTAssertEqual(try read(a), ["A": "a", "B": "fromB"]) }
+        XCTAssertEqual(try a.home.load().sync!.others.count, 0)
+    }
+
+    func testAnApprovalLetsNobodyInAndCombinesNothing() throws {
+        let (a, b) = try two()
+        cloud.down = true
+        try a.set(["A": "a"]); try b.set(["B": "b"])
+        a.lock()
+        _ = try read(a, "A")
+        cloud.down = false
+        b.sync()
+        let c = try Mac("c", cloud, code: &code)
+        a.sync(); a.sync()
+        XCTAssertEqual(a.broker.holds.map(\.what), ["global/default/A"])
+        XCTAssertFalse(a.broker.devices.contains { $0.name == "c" })
+        XCTAssertTrue(a.broker.syncProblems.contains { $0.contains("Unlock the global space") })
+        XCTAssertEqual(try a.home.load().sync!.others.count, 1)
+        _ = try a.broker.unlock(nil, seconds: 60, for: a.who); a.sync()
+        XCTAssertTrue(a.broker.devices.contains { $0.name == "c" })
+        XCTAssertEqual(try a.home.load().sync!.others.count, 0)
+        XCTAssertTrue(c.home.exists)
+    }
+
+    func testAnApprovalIsEnoughToSeeThatThisMacWasTakenOut() throws {
+        for late in [false, true] {
+            cloud.all = [:]
+            let (a, b) = try two()
+            b.lock()
+            if !late { _ = try read(b, "A") }
+            _ = try a.broker.removeMac("b", keep: false, for: a.who); _ = a.broker.whenSynced()
+            b.sync()
+            if late { // Known while locked, and proven by the next yes, which gives nothing out.
+                XCTAssertTrue(b.home.exists)
+                let waits = waiting(b) { try self.read(b, "A") }
+                XCTAssertThrowsError(try waits()) { XCTAssertEqual($0 as? WardError, Broker.erased) }
+            }
+            XCTAssertFalse(b.home.exists, "late: \(late)")
+            XCTAssertThrowsError(try read(b, "A"))
+        }
+    }
+
+    func testErasingFailsWhatWaits() throws {
+        let (a, b) = try two(), gate = DispatchSemaphore(value: 0)
+        b.lock()
+        _ = try read(b, "A")
+        b.approver.answer = { gate.wait() }
+        let use = waiting(b) { _ = try self.read(b, "B") }, once = waiting(b) { _ = try b.broker.variables(set: "default", in: nil, for: b.who, purpose: "x", once: true) }
+        _ = try a.broker.removeMac("b", keep: false, for: a.who); _ = a.broker.whenSynced()
+        b.sync(); gate.signal()
+        for answer in [use, once] { XCTAssertThrowsError(try answer()) { XCTAssertEqual($0 as? WardError, Broker.erased) } }
+        XCTAssertEqual(b.broker.holds, [])
+    }
+
+    func testAMacThatKeepsItsKeysLeavesWithAnUnlock() throws {
+        let (a, b) = try two()
+        b.lock()
+        _ = try read(b, "A")
+        _ = try a.broker.removeMac("b", keep: true, for: a.who); _ = a.broker.whenSynced()
+        b.sync()
+        XCTAssertTrue(b.broker.syncs)
+        let fetches = cloud.fetches
+        try asks(b, 0) { for _ in 0..<5 { XCTAssertEqual(try read(b, "A"), ["A": "1"]) } }
+        try asks(b, 1) { XCTAssertEqual(try read(b, "B"), ["B": "1"]) }
+        Thread.sleep(forTimeInterval: 0.3); _ = b.broker.whenSynced()
+        XCTAssertEqual(cloud.fetches, fetches)
+        _ = try b.broker.unlock(nil, seconds: 60, for: b.who); b.sync()
+        XCTAssertFalse(b.broker.syncs); XCTAssertEqual(try b.get(), ["A": "1", "B": "1"])
+    }
+
+    func testAnApprovalSeesThatARemovalIsFalse() throws {
+        for late in [false, true] {
+            cloud.all = [:]
+            let (a, b) = try two()
+            b.lock()
+            if !late { _ = try read(b, "A") }
+            var s = try snapshot("a")
+            s.counter += 1; s.removals = [Removal(device: "b", keep: false, proofs: Dictionary(uniqueKeysWithValues: s.spaces.map { ($0.id, Data(repeating: 1, count: 32)) }))]
+            let body = try JSONEncoder.stable.encode(s), signer = try a.home.load().sync!.signer
+            cloud.all["mac-a.json"] = try JSONEncoder.stable.encode(Envelope(from: "a", body: body, signature: signer.sign(Envelope.signed(body, from: "a"))))
+            let said = b.sync()
+            XCTAssertEqual(try b.home.load().sync!.leaving != nil, late)
+            if !late { XCTAssertTrue(said.contains { $0.contains("without proof") }, "\(said)") }
+            try asks(b, late ? 1 : 0) { XCTAssertEqual(try read(b, "A"), ["A": "1"]) }
+            b.sync()
+            XCTAssertTrue(b.home.exists); XCTAssertNil(try b.home.load().sync!.leaving); XCTAssertEqual(b.broker.unlocked, [:])
+            let was = try snapshot("b").counter
+            try b.set(["B": "2"]); XCTAssertGreaterThan(try snapshot("b").counter, was)
+        }
     }
 
     /// Until nothing is left to tell.
