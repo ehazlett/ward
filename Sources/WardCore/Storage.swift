@@ -11,6 +11,12 @@ public struct Home {
     public var agentSocket: String { url.appendingPathComponent("agent.sock").path }
     public var controlSocket: String { url.appendingPathComponent("ward.sock").path }
     var keyring: URL { url.appendingPathComponent("keyring.json") }
+    /// What VMs may read, one that was damaged, and their sockets. Of this Mac alone: in no copy, backup or
+    /// other Mac.
+    var guests: URL { url.appendingPathComponent("guests.json") }
+    var guestsDamaged: URL { url.appendingPathComponent("guests-damaged.json") }
+    var guestFolder: URL { url.appendingPathComponent("guest") }
+    func guestSocket(_ vm: String) -> String { guestFolder.appendingPathComponent("\(vm).sock").path }
     var log: URL { url.appendingPathComponent("log.jsonl") }
     public var exists: Bool { FileManager.default.fileExists(atPath: keyring.path) }
 
@@ -33,12 +39,13 @@ public struct Home {
         return ring
     }
 
-    /// Deletes every copy of the keyring that Ward keeps here.
+    /// Deletes every copy of the keyring that Ward keeps here, and what goes with it.
     func erase() throws {
         let files = FileManager.default
         for f in try files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
             let name = f.lastPathComponent
-            if name == "copies" || name.hasPrefix("push-") || name.hasPrefix("keyring") || name.hasPrefix(".keyring") { try files.removeItem(at: f) }
+            if name == "copies" || name.hasPrefix("push-") || name.hasPrefix("keyring") || name.hasPrefix(".keyring")
+                || name == "guest" || name.hasPrefix("guests") || name.hasPrefix(".guests") { try files.removeItem(at: f) }
         }
     }
 

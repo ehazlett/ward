@@ -8,8 +8,24 @@ import Security
 protocol Approver: AnyObject {
     /// Asks once for all of `spaces`. Throws `Refusal` when the person says no.
     func release(_ spaces: [Space], for device: Device, reason: String) throws -> [String: SymmetricKey]
-    /// Takes the prompt down: something else answered, or nobody did.
+    /// A prompt is decided on, and `release` comes next. A `cancel` from here on is for this one.
+    func begin()
+    /// Takes the prompt down, also if it is not up yet: something else answered, or nobody did.
     func cancel()
+}
+
+extension Approver { func begin() {} }
+
+/// A prompt on its way up, which can be taken down at any time from when it was decided on.
+final class Prompt {
+    private let lock = NSLock()
+    private var close: (() -> Void)?, isCancelled = false
+
+    func begin() { lock.withLock { (close, isCancelled) = (nil, false) } }
+    /// It comes up now, and `close` takes it down. False when that was asked for already: it must not then.
+    func shows(_ close: @escaping () -> Void) -> Bool { lock.withLock { if !isCancelled { self.close = close }; return !isCancelled } }
+    func ended() { lock.withLock { close = nil } }
+    func cancel() { lock.withLock { isCancelled = true; return close }?() }
 }
 
 struct Refusal: Error {}
@@ -56,14 +72,13 @@ public enum Touch {
 }
 
 final class TouchApprover: Approver {
-    private let lock = NSLock()
-    private var context: LAContext?
+    private let prompt = Prompt()
 
     func release(_ spaces: [Space], for device: Device, reason: String) throws -> [String: SymmetricKey] {
         guard let handle = device.handle else { throw WardError("\(device.name) has no key on this Mac.") }
         let context = LAContext()
-        lock.withLock { self.context = context }
-        defer { lock.withLock { self.context = nil }; context.invalidate() }
+        guard prompt.shows({ context.invalidate() }) else { throw Refusal() }
+        defer { prompt.ended(); context.invalidate() }
         // One touch, whose context then uses the key for each space.
         var made: Unmanaged<CFError>?, failure: Error?
         guard let access = Touch.access(&made) else { throw WardError("Touch ID cannot be used now.") }
@@ -90,12 +105,15 @@ final class TouchApprover: Approver {
         catch { throw WardError("The Touch ID key no longer works, as happens when fingerprints change. Run: ward recover") }
     }
 
-    func cancel() { lock.withLock { context }?.invalidate() }
+    func begin() { prompt.begin() }
+    func cancel() { prompt.cancel() }
 }
 
 #if WARD_TESTING
 /// Approves by itself, for tests of the whole program. Not in a normal build.
 final class SoftwareApprover: Approver {
+    private let prompt = Prompt()
+
     static func makeDevice() -> Device {
         let key = P256.KeyAgreement.PrivateKey()
         return Device(id: Crypto.newID(), name: ProcessInfo.processInfo.environment["WARD_TEST_NAME"] ?? "Test device", kind: .software, publicKey: key.publicKey.x963Representation,
@@ -105,8 +123,16 @@ final class SoftwareApprover: Approver {
         FileHandle.standardError.write(Data("PROMPT \(reason)\n".utf8))
         if ProcessInfo.processInfo.environment["WARD_TEST_ANSWER"] == "no" { throw Refusal() }
         if ProcessInfo.processInfo.environment["WARD_TEST_ANSWER"] == "locked" { throw Unavailable("Touch ID: User interaction required.") }
+        if ProcessInfo.processInfo.environment["WARD_TEST_ANSWER"] == "wait" { // Nobody answers, until it is taken down.
+            let done = DispatchSemaphore(value: 0)
+            if prompt.shows({ done.signal() }) { done.wait() }
+            prompt.ended()
+            FileHandle.standardError.write(Data("TAKEN DOWN\n".utf8))
+            throw Refusal()
+        }
         return try unwrap(spaces, device: device, key: P256.KeyAgreement.PrivateKey(rawRepresentation: device.handle ?? Data()))
     }
-    func cancel() {}
+    func begin() { prompt.begin() }
+    func cancel() { prompt.cancel() }
 }
 #endif

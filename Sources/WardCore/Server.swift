@@ -3,30 +3,65 @@ import Foundation
 
 /// A Unix socket only this user can use, with a thread per connection.
 final class SocketServer {
-    private let fd: Int32
-    let path: String
+    /// Wakes the thread that accepts. It stays open for as long as the server or that thread is there, so
+    /// that its numbers are never another file's.
+    private final class Wake {
+        private var ends: [Int32] = [-1, -1]
+        init() throws { guard pipe(&ends) == 0 else { throw WardError("Could not make a pipe: \(String(cString: strerror(errno)))") } }
+        deinit { ends.forEach { Darwin.close($0) } }
+        var reads: Int32 { ends[0] }
+        func ring() { var b: UInt8 = 1; _ = Darwin.write(ends[1], &b, 1) }
+    }
 
-    init(path: String, _ handle: @escaping (Connection) -> Void) throws {
+    let path: String
+    private let wake: Wake
+    private let lock = NSLock()
+    private var isStopped = false
+
+    /// `admit` may turn a connection away, having answered it. It is asked before there is a thread for it.
+    init(path: String, admit: @escaping (Connection) -> Bool = { _ in true }, _ handle: @escaping (Connection) -> Void) throws {
         self.path = path
         if let live = try? Connection(to: path) { live.close(); throw WardError("Ward is running already.") }
+        wake = try Wake()
         unlink(path)
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        let bound = try Self.address(path) { bind(fd, $0, $1) }
-        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0 else {
-            throw WardError("Could not listen on \(path): \(String(cString: strerror(errno)))")
-        }
-        Thread.detachNewThread { [fd] in
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        do {
+            let bound = try Self.address(path) { bind(fd, $0, $1) }
+            guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
+                throw WardError("Could not listen on \(path): \(String(cString: strerror(errno)))")
+            }
+        } catch { Darwin.close(fd); throw error }
+        // This thread alone closes the socket: closed elsewhere, its number could be another's by the next accept.
+        Thread.detachNewThread { [wake, weak self] in
+            defer { Darwin.close(fd) }
             while true {
+                var wait = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0), pollfd(fd: wake.reads, events: Int16(POLLIN), revents: 0)]
+                guard poll(&wait, 2, -1) >= 0 || errno == EINTR else { sleep(1); continue }
+                if wait[1].revents != 0 { return }
                 let c = accept(fd, nil, nil)
-                if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; if errno == EMFILE { sleep(1); continue }; return }
+                if c < 0 { if ![EINTR, ECONNABORTED, EAGAIN].contains(errno) { sleep(1) }; continue }
                 var uid: uid_t = 0, gid: gid_t = 0
-                guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { close(c); continue }
-                Thread.detachNewThread { let link = Connection(fd: c); handle(link); link.close() }
+                // It is non-blocking, as the socket it came from is.
+                guard getpeereid(c, &uid, &gid) == 0, uid == getuid(), fcntl(c, F_SETFL, 0) == 0, self?.stopped != true else { Darwin.close(c); continue }
+                let link = Connection(fd: c)
+                guard admit(link) else { link.close(); continue }
+                Thread.detachNewThread { handle(link); link.close() }
             }
         }
     }
 
-    func stop() { shutdown(fd, SHUT_RDWR); close(fd); unlink(path) }
+    private var stopped: Bool { lock.withLock { isStopped } }
+
+    /// Takes no more connections. Its path is gone when this returns, and may be another's from then on.
+    /// Only the first call does anything.
+    func stop() {
+        lock.withLock {
+            guard !isStopped else { return }
+            isStopped = true
+            unlink(path)
+            wake.ring()
+        }
+    }
 
     static func address<T>(_ path: String, _ use: (UnsafePointer<sockaddr>, socklen_t) -> T) throws -> T {
         var a = sockaddr_un()
@@ -55,6 +90,8 @@ final class Connection {
         self.init(fd: fd)
     }
     func close() { Darwin.close(fd) }
+    /// Ends it for both sides, also for a write under way. What it is served by still closes it.
+    func shutDown() { shutdown(fd, SHUT_RDWR) }
 
     /// The process at the other end.
     var peer: Int32 {
@@ -79,6 +116,66 @@ final class Connection {
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { return false }
             at += n
+        }
+        return true
+    }
+
+    // MARK: for the other side not to be waited for
+
+    /// The name of the program at the other end, from the kernel. Nothing else is asked about it.
+    var peerProgram: String {
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(peer, &path, UInt32(path.count)) > 0 else { return "unknown" }
+        return (String(cString: path) as NSString).lastPathComponent
+    }
+
+    /// Whether the other side ended it, or sent more than it should have.
+    var isOver: Bool {
+        var b: UInt8 = 0
+        let n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT)
+        return n >= 0 || ![EAGAIN, EINTR].contains(errno)
+    }
+
+    /// Waits until it can be read or written. False when the time is up.
+    private func ready(_ events: Int32, until: Double) -> Bool {
+        while true {
+            let left = until - uptime()
+            guard left > 0 else { return false }
+            var wait = pollfd(fd: fd, events: Int16(events), revents: 0)
+            let n = poll(&wait, 1, Int32(max(1, min(left, 60) * 1000)))
+            if n > 0 { return true }
+            if n < 0, errno != EINTR { return false }
+        }
+    }
+
+    enum Line { case line(Data), bad, nothing }
+    /// One line, which must be all that comes, by then. `nothing` when it ended without a byte.
+    func line(limit: Int, within seconds: Double) -> Line {
+        let until = uptime() + seconds
+        var got = Data(), buffer = [UInt8](repeating: 0, count: limit + 1)
+        while ready(POLLIN, until: until) {
+            let n = recv(fd, &buffer, buffer.count - got.count, MSG_DONTWAIT)
+            if n < 0, [EAGAIN, EINTR].contains(errno) { continue }
+            if n <= 0 { return got.isEmpty ? .nothing : .bad }
+            got.append(contentsOf: buffer[0..<n])
+            if let end = got.firstIndex(of: 10) { return end == got.count - 1 ? .line(got.dropLast()) : .bad }
+            if got.count > limit { return .bad }
+        }
+        return .bad
+    }
+
+    /// Writes all of it by then, or gives up.
+    @discardableResult func write(_ data: Data, within seconds: Double) -> Bool {
+        let until = uptime() + seconds
+        var at = 0
+        // MSG_DONTWAIT does not keep a send from waiting on macOS, only a recv.
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+        defer { _ = fcntl(fd, F_SETFL, 0) }
+        while at < data.count {
+            let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + at, data.count - at) }
+            if n > 0 { at += n; continue }
+            if n < 0, errno == EINTR { continue }
+            guard n < 0, [EAGAIN, ENOBUFS].contains(errno), ready(POLLOUT, until: until) else { return false }
         }
         return true
     }
@@ -132,7 +229,7 @@ enum AgentProtocol {
 
 /// What the ward command, Herdr and a phone say to the broker, as JSON.
 public struct Request: Codable {
-    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush }
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest }
     public var verb: Verb
     /// A key's or a variable's name.
     public var name: String?
@@ -157,6 +254,8 @@ public struct Request: Codable {
     public var label: String?
     /// For removeMac: whether it keeps its keys.
     public var keep: Bool?
+    /// For allowGuest and revokeGuest: the VM's name. `names` are the variables, or none for all it has.
+    public var vm: String?
     public var phone: Phone.Ask?
     public init(_ verb: Verb) { self.verb = verb }
 }
@@ -176,6 +275,27 @@ public struct Reply: Codable {
     /// `unlocked` is the seconds each open space has left, and `holds` the approvals that last.
     public struct Watched: Codable { public var version: Int; public var pending: [Pending]; public var unlocked: [String: Double]; public var spaces: [String]
         public var holds: [Hold]? }
+    /// A VM, and the variables it may read.
+    public struct Guest: Codable {
+        /// Whether what allows it is as the person approved it. "not checked" while its space is locked.
+        public enum State: String, Codable { case ok, notChecked = "not checked", notGenuine = "not genuine", missing }
+        public struct Permission: Codable { public var name: String; public var space: String; public var set: String
+            /// Whether it was allowed with --always, and whether each read asks, as its set can have it do too.
+            public var always: Bool; public var asks: Bool
+            public var state: State
+            /// For how long the VM may still read it without asking.
+            public var seconds: Double? }
+        public var name: String
+        public var socket: String
+        /// Why it has no socket.
+        public var problem: String?
+        /// For how long its requests are refused.
+        public var paused: Double?
+        public var permissions: [Permission]
+    }
+    public var guests: [Guest]?
+    /// What was wrong with the file of them.
+    public var problems: [String]?
     /// `problems` is why the other Macs may not know yet.
     public struct Removed: Codable { public var mac: String; public var own: Bool; public var problems: [String] }
     public var removed: Removed?
@@ -312,6 +432,12 @@ enum Control {
         case .startSync:
             try broker.startSync(for: caller)
             r = try answer(Request(.sync), broker, caller)
+        case .guests: (r.guests, r.problems) = (broker.guestList, broker.guests.problems)
+        case .allowGuest:
+            guard let vm = q.vm else { throw WardError("The VM's name is missing.") }
+            try broker.allowGuest(vm, q.names ?? [], in: q.set, of: places(), always: q.always ?? false, for: caller)
+            r.guests = broker.guestList.filter { $0.name == vm }
+        case .revokeGuest: try broker.revokeGuest(q.vm ?? "", q.names, for: caller)
         case .log: r.log = broker.log(last: Int(q.seconds ?? 20))
         }
         return r

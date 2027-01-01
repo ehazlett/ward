@@ -6,11 +6,15 @@ import Foundation
 enum Thing: Hashable {
     case key(space: String, item: String)
     case variable(space: String, set: String, name: String)
+    /// A variable for one VM, and not for this Mac's own programs. `change` is the VM's number of changes
+    /// when it was asked for (`Guests`), so that none from before an `allow` or a `revoke` is for a later read.
+    case guest(vm: String, change: Int, space: String, set: String, name: String)
 
     /// The space's id.
     var space: String {
-        switch self { case .key(let s, _), .variable(let s, _, _): s }
+        switch self { case .key(let s, _), .variable(let s, _, _), .guest(_, _, let s, _, _): s }
     }
+    func isOf(vm: String) -> Bool { if case .guest(vm, _, _, _, _) = self { true } else { false } }
 }
 
 /// The approvals that last. Each lets one thing be used without asking until its time, while the rest

@@ -25,6 +25,8 @@ struct Push {
         /// The key what waits is sealed for: P-256, X9.63. Not the one that unlocks, as the phone
         /// opens this without its owner's face. Older apps have none, and are told only that something waits.
         var notices: Data?
+        /// The `Phone.Ask.terms` it sent last, if any, so that they are known after a restart.
+        var terms: Int?
 
         init?(token: Data, app: String, sandbox: Bool, tag: String?, notices: Data? = nil) {
             guard (16...200).contains(token.count), app.range(of: "^[A-Za-z0-9.-]{1,155}$", options: .regularExpression) != nil,

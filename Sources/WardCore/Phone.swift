@@ -37,6 +37,10 @@ public enum Phone {
         public var tag: String?
         /// For push: the key to seal what waits for, P-256, X9.63. Without one, only that something does is said.
         public var notices: Data?
+        /// The newest kind of yes that the app can show, sent with every ask. 1: it knows `Pending.effect` with
+        /// both its values, and `Hold.who`. Without it a VM's read is given only once, and letting a VM read is
+        /// neither shown nor can be answered.
+        public var terms: Int?
         public init(_ kind: Kind) { self.kind = kind }
     }
 
@@ -58,7 +62,8 @@ public enum Phone {
         public var spaces: [String]
         /// Whether this Mac can tell phones that something waits. Older Wards leave it out.
         public var push: Bool?
-        /// The approvals that last, each for one key or variable, for a paired phone. Their spaces are not
+        /// The approvals that last, each for one key or variable, for a paired phone, those of VMs too (`who`).
+        /// It gets them whatever its `terms`. Their spaces are not
         /// among `unlocked`; locking them ends these. Older Wards leave it out. `Hold` and
         /// `Pending.effect` say how to read what is not known.
         public var holds: [Hold]?
