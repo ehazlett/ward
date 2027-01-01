@@ -225,6 +225,26 @@ python3 -c "print('LONG=' + 'é\"x' * (1 << 18), end='')" >"$T/long.env" # A MiB
 ok "a long value arrives whole" "$(vm get LONG | shasum)" "$("$W" get LONG --global | shasum)"
 stop; serve
 ok "a restart needs nothing done" "$(vm get TOKEN)" "hunter2"
+# What connects and writes only after a while is answered, on each kind of socket.
+ok "a slow writer is answered" "$(python3 - "$WARD_HOME" <<'PY'
+import json, socket, struct, sys, time
+def ask(path, text):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1] + path); time.sleep(0.5)
+    s.sendall(text[:3]); time.sleep(0.5); s.sendall(text[3:])
+    return s.recv(5 + 65536)
+framed = lambda b: struct.pack(">I", len(b)) + b
+print(ask("/agent.sock", framed(b"\x0b"))[4], ask("/ward.sock", framed(b'{"verb":"status"}'))[4:5], ask("/guest/dev.sock", b'{"v":1,"get":"TOKEN"}\n'))
+PY
+)" "12 b'{' b'{\"value\":\"hunter2\"}"
+# Killed, it can take nothing away itself.
+"$W" guest allow ci PLAIN --global >/dev/null; kill -9 "$SERVER"; wait "$SERVER" 2>/dev/null || true
+python3 -c 'import json,sys; p=sys.argv[1]; f=json.load(open(p)); del f["guests"]["ci"]; [p.update(always=True) for p in f["guests"]["dev"] if p["name"] == "PLAIN"]; json.dump(f, open(p, "w"))' "$WARD_HOME/guests.json"
+ok "a killed Ward leaves its sockets" "$(ls "$WARD_HOME/guest" | tr '\n' ' ')" "ci.sock dev.sock "
+rm "$WARD_HOME/ward.sock"; serve
+ok "and the next one makes its own" "$(vm get TOKEN)$(ls "$WARD_HOME/guest")$(stat -f %Lp "$WARD_HOME/guest" "$WARD_HOME/guest/dev.sock" "$WARD_HOME/guests.json" | tr '\n' ' ')" "hunter2dev.sock700 600 600 "
+ok "a line changed by hand gives nothing" "$(code vm get PLAIN)$(tail -1 "$T/prompts")$("$W" unlock --global)$("$W" guest ls | grep PLAIN)" "exit 1PROMPT use PLAIN of global/default just this once, for VM dev, "
+ok "and ls says so" "$("$W" guest ls | grep PLAIN)" "not genuine"
+"$W" guest allow dev PLAIN --global >/dev/null
 ok "revoke one" "$("$W" guest revoke dev LONG)$(code vm get LONG)" "may no longer read LONG.exit 3"
 "$W" rm LONG --global >/dev/null # Too long for a command's environment.
 ok "revoke the VM" "$("$W" guest revoke dev)$(code vm get TOKEN)$(ls "$WARD_HOME/guest")" "may read nothing any more.exit 7"

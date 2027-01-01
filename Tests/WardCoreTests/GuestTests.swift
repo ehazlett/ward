@@ -193,6 +193,33 @@ final class GuestTests: XCTestCase {
         XCTAssertEqual(approver.reasons.count, 1)
     }
 
+    func testEachApprovalHasAnEndOfItsOwn() throws {
+        let b = try broker(unlock: 2)
+        try ready(b)
+        try asks(1) { XCTAssertEqual(try get("A"), value("1")) }
+        usleep(1_200_000)
+        try asks(1) { XCTAssertEqual(try get("B"), value("2")) }
+        usleep(1_000_000)
+        XCTAssertEqual(b.holds.map(\.name), ["B"])
+        try asks(0) { XCTAssertEqual(try get("B"), value("2")) }
+        try asks(1) { XCTAssertEqual(try get("A"), value("1")) }
+    }
+
+    /// The same variable, asked for by this Mac's own program and two VMs at once: a yes is for one of them.
+    func testAYesLetsNobodyElseGoOn() throws {
+        let b = try broker(prompts: false) { $0.guests.gap = 0 }
+        func yes(_ work: @escaping () throws -> Void) throws { let w = waiting(b, work); try b.approve(b.pending.last!.id); try w() }
+        try yes { try self.set(b, ["A": "1"]) }; for vm in ["dev", "ci"] { try yes { try self.allow(b, vm, "A") } }; reset(b)
+        let mine = waiting(b) { try self.own(b, "A") }, own = b.pending[0].id
+        let (dev, one) = try asking(b, "A"), (ci, two) = try asking(b, "A", "ci")
+        try b.approve(one); XCTAssertEqual(dev.rest(), value("1"))
+        usleep(200_000); XCTAssertEqual(b.pending.map(\.id), [own, two]); XCTAssertEqual(b.holds.map(\.who), ["VM dev"])
+        try b.approve(own); try mine()
+        usleep(200_000); XCTAssertEqual(b.pending.map(\.id), [two]); XCTAssertEqual(b.holds.map(\.who), [nil, "VM dev"])
+        try b.approve(two); XCTAssertEqual(ci.rest(), value("1"))
+        XCTAssertEqual(approver.reasons.count, 3)
+    }
+
     func testAlwaysAsksOnEachRead() throws {
         let b = try broker()
         try ready(b); try allow(b, "dev", "A", always: true); reset(b)
@@ -466,6 +493,41 @@ final class GuestTests: XCTestCase {
         XCTAssertThrowsError(try b.revokeGuest("dev", ["C"], for: outside)) { XCTAssertEqual(($0 as? WardError)?.kind, .notFound) }
     }
 
+    /// Programs in the VM read all the time, with an approval that lasts, while the variable is revoked.
+    func testNoReadAfterARevokeGivesTheValue() throws {
+        let b = try broker { $0.guests.burst = 1_000_000 }, lock = NSLock(), group = DispatchGroup()
+        try ready(b)
+        var round = 0, isRevoked = false, isDone = false, late: [String] = [], given = 0
+        for _ in 0..<4 {
+            group.enter()
+            Thread.detachNewThread { [self] in
+                defer { group.leave() }
+                while !lock.withLock({ isDone }) {
+                    let begun = lock.withLock { isRevoked ? round : nil }
+                    guard let p = try? connect() else { continue }
+                    p.ask("A")
+                    let said = p.rest(5) ?? "nothing"
+                    lock.withLock {
+                        if said == value("1") { given += 1; if isRevoked, begun == round { late.append(said) } }
+                        else if !["", problem(.notAllowed)].contains(said) { late.append(said) }
+                    }
+                }
+            }
+        }
+        for _ in 0..<40 {
+            let before = lock.withLock { given }
+            soon { lock.withLock { given } > before }
+            try b.revokeGuest("dev", ["A"], for: outside)
+            lock.withLock { round += 1; isRevoked = true }
+            usleep(20_000)
+            lock.withLock { isRevoked = false }
+            try allow(b, "dev", "A")
+        }
+        lock.withLock { isDone = true }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(late, [])
+    }
+
     func testAGuestThatDoesNotReadHoldsUpNobody() throws {
         let b = try broker()
         try set(b, ["BIG": String(repeating: "x", count: 1 << 20), "A": "1"]); try allow(b, "dev", "BIG", "A"); reset(b)
@@ -633,6 +695,21 @@ final class GuestTests: XCTestCase {
         XCTAssertEqual(b.guestList.count, 0); XCTAssertFalse(FileManager.default.fileExists(atPath: home.guestSocket("dev")))
         try FileManager.default.removeItem(at: home.guests)
         try allow(b, "dev", "A"); XCTAssertEqual(try get("A"), value("1"))
+    }
+
+    func testNoFileStaysOpen() throws {
+        let b = try broker { $0.guests.burst = 1000 }
+        try ready(b); try allow(b, "ci", "A"); _ = try get("A", "ci")
+        func open() -> Int { (0..<Int32(getdtablesize())).filter { fcntl($0, F_GETFD) >= 0 }.count }
+        usleep(300_000)
+        let before = open()
+        for _ in 0..<30 {
+            let idle = try connect()
+            _ = try get("NO"); _ = try get("A")
+            try b.revokeGuest("dev", nil, for: outside); try allow(b, "dev", "A")
+            idle.close()
+        }
+        soon { open() <= before + 1 }
     }
 
     func testSocketsComeAndGoWithoutMixingUpTheirClients() throws {
@@ -1048,6 +1125,20 @@ final class GuestTests: XCTestCase {
         XCTAssertEqual(b.holds.map(\.who), [nil])
     }
 
+    /// From an app of either kind it is the same no.
+    func testANoOnAPhoneHasTheVMPause() throws {
+        for terms in [1, nil] as [Int?] {
+            let setup = try broker(), phone = FakePhone()
+            try ready(setup); try phone.pair(setup); reset(setup)
+            let b = try broker(prompts: false), (p, id) = try asking(b, "A")
+            _ = try phone.ask(b, .deny) { $0.request = id; $0.terms = terms }
+            XCTAssertEqual(p.rest(), problem(.refused))
+            XCTAssertEqual(try XCTUnwrap(b.guestList[0].paused), 60, accuracy: 3)
+            XCTAssertEqual(try get("B"), problem(.refused)); XCTAssertEqual(b.pending, [])
+            XCTAssertEqual(events(b, "refused").last?.detail, "global/default/A, through \(program)")
+        }
+    }
+
     func testWhichPhonesAreTold() throws {
         let lock = NSLock()
         var sent: [(UInt8, String)] = []
@@ -1192,6 +1283,36 @@ final class GuestSyncTests: XCTestCase {
         _ = try a.openAll(); _ = try a.broker.removeMac("b", keep: true, for: a.who); _ = a.broker.whenSynced(); b.sync()
         try asks(b, 0) { XCTAssertEqual(try read(b, "A"), "1") }
         XCTAssertTrue(b.home.exists); XCTAssertTrue(c.home.exists)
+    }
+
+    func testARemovalWithoutProofEndsNoApprovalOfAVM() throws {
+        for late in [false, true] {
+            let (a, b) = try two()
+            try allow(b, "A"); b.lock()
+            if !late { XCTAssertEqual(try read(b, "A"), "1") }
+            var s = try JSONDecoder.stable.decode(Snapshot.self, from: JSONDecoder.stable.decode(Envelope.self, from: XCTUnwrap(cloud.all["mac-a.json"])).body)
+            s.counter += 1; s.removals = [Removal(device: "b", keep: false, proofs: Dictionary(uniqueKeysWithValues: s.spaces.map { ($0.id, Data(repeating: 1, count: 32)) }))]
+            let body = try JSONEncoder.stable.encode(s), signer = try a.home.load().sync!.signer
+            cloud.all["mac-a.json"] = try JSONEncoder.stable.encode(Envelope(from: "a", body: body, signature: signer.sign(Envelope.signed(body, from: "a"))))
+            b.sync()
+            try asks(b, late ? 1 : 0) { for _ in 0..<2 { XCTAssertEqual(try read(b, "A"), "1") } }
+            b.sync()
+            XCTAssertTrue(b.home.exists); XCTAssertEqual(b.broker.holds.map(\.who), ["VM d"]); XCTAssertEqual(b.broker.guestList.count, 1)
+        }
+    }
+
+    func testOtherMacsAreNotToldWhatVMsMayRead() throws {
+        let (a, b) = try two()
+        try allow(a, "A"); XCTAssertEqual(try read(a, "A"), "1"); try a.set(["B": "2"]); a.sync(); b.sync()
+        let tag = try XCTUnwrap(a.broker.guests.all.first?.permissions.first?.tag).base64EncodedString()
+        XCTAssertTrue(try String(contentsOf: a.home.guests, encoding: .utf8).replacingOccurrences(of: "\\/", with: "/").contains(tag))
+        XCTAssertFalse(cloud.all.isEmpty)
+        for (name, data) in cloud.all {
+            var texts = [String(decoding: data, as: UTF8.self)]
+            if let e = try? JSONDecoder.stable.decode(Envelope.self, from: data) { texts.append(String(decoding: e.body, as: UTF8.self)) }
+            for t in texts.map({ $0.replacingOccurrences(of: "\\/", with: "/") }) { XCTAssertFalse(t.contains(tag) || t.contains("guest"), name) }
+        }
+        XCTAssertEqual(b.broker.guestList.count, 0)
     }
 
     func testAPermissionOutlivesItsSpacesKey() throws {
