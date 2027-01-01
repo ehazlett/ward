@@ -803,7 +803,7 @@ public final class Broker {
         // One where the set has nothing left is not needed, unless it has the set ask.
         let needs = things.isEmpty ? places : places.filter { s in !names(s, before).isEmpty || before.asks(set: name, space: s.id) }
         let asks = needs.contains { s in before.asks(set: name, space: s.id) || names(s, before).contains { before.asks($0, in: name, space: s.id) } }
-        let paths = needs.map { "\($0.name)/\(name)" }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let paths = needs.reversed().map { "\($0.name)/\(name)" }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         let different = Set(needs.flatMap { names($0, before) })
         let what = different.isEmpty ? "the variables" : different.count == 1 ? plain(different.first!, max: 60) : "\(different.count) variables"
         let always = once || foreign || asks || things.isEmpty
