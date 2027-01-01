@@ -404,6 +404,28 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(b.broker.syncs); XCTAssertEqual(try b.get(), ["A": "1", "B": "1"])
     }
 
+    /// As above, with changes of two Macs that the read combines.
+    func testAMacThatKeepsItsKeysStartsNoExchangeByCombining() throws {
+        let (a, b) = try two()
+        cloud.down = true
+        try a.set(["A": "a"]); try b.set(["B": "b"])
+        b.lock()
+        _ = try read(b)
+        cloud.down = false
+        a.sync(); b.sync()
+        XCTAssertEqual(try b.home.load().sync!.others.count, 1)
+        _ = try a.broker.removeMac("b", keep: true, for: a.who); _ = a.broker.whenSynced()
+        b.sync()
+        XCTAssertNotNil(try b.home.load().sync!.leaving)
+        let fetches = cloud.fetches
+        try asks(b, 0) { for _ in 0..<3 { XCTAssertEqual(try read(b), ["A": "a", "B": "b"]) } }
+        Thread.sleep(forTimeInterval: 0.3); _ = b.broker.whenSynced()
+        XCTAssertEqual(cloud.fetches, fetches)
+        XCTAssertTrue(b.broker.syncs)
+        _ = try b.broker.unlock(nil, seconds: 60, for: b.who); b.sync()
+        XCTAssertFalse(b.broker.syncs); XCTAssertEqual(try b.get(), ["A": "a", "B": "b"])
+    }
+
     /// The same with more than one waiting: neither the one that gets the yes nor another goes on.
     func testVariablesThatChangeWhileSeveralAskAreNotGiven() throws {
         let (a, b) = try two()

@@ -1490,7 +1490,8 @@ public final class Broker {
         let before = lock.withLock { ring }
         var next = before
         Sync.resolve(&next, keys: all)
-        if mayKeep, next != before { try? commit(next) }
+        // A Mac that was taken out has nothing to publish, and leaves with an unlock.
+        if mayKeep, next != before { try? commit(next, tell: next.sync?.leaving == nil) }
         guard !lock.withLock({ isErased }) else { throw Self.erased }
         return (next, all)
     }
