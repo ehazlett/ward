@@ -156,6 +156,15 @@ final class GuestTests: XCTestCase {
         }
         b.lockNow("strata", for: outside)
         try asks(0) { XCTAssertEqual(try get("A"), value("1")) }
+        // A change while it is asked: the yes is for that read alone.
+        try allow(b, "dev", "B"); reset(b)
+        let gate = DispatchSemaphore(value: 0)
+        approver.answer = { gate.wait() }
+        let (p, _) = try asking(b, "A"); soon { self.approver.reasons.count == 1 }
+        try b.revokeGuest("dev", ["B"], for: outside); gate.signal()
+        XCTAssertEqual(p.rest(), value("1")); XCTAssertEqual(b.holds, [])
+        approver.answer = {}
+        try asks(1) { XCTAssertEqual(try get("A"), value("1")) }
         // None outlasts Ward.
         let c = try broker(unlock: 1)
         try asks(1) { XCTAssertEqual(try get("A"), value("1")); usleep(600_000); XCTAssertEqual(try get("A"), value("1")) }
@@ -571,6 +580,17 @@ final class GuestTests: XCTestCase {
         try Data().write(to: home.guestsDamaged); b.guests.stop()
         try home.erase()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.url.path).filter { $0.contains("guest") }, [])
+    }
+
+    func testNothingIsAllowedOnceTheKeysAreGone() throws {
+        let g = Guests(home: home, limits: Guests.Limits()) { _, _, _ in }
+        defer { g.stop() }
+        let since = try g.begin("dev")
+        g.erase()
+        let p = Permission(space: "s", set: "default", name: "A", always: false)
+        XCTAssertThrowsError(try g.add([p], to: "dev", since: since)) { XCTAssertEqual($0 as? WardError, Broker.erased) }
+        XCTAssertThrowsError(try g.begin("dev"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.guests.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: home.guestSocket("dev")))
     }
 
     // MARK: sockets
