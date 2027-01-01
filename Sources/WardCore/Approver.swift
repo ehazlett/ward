@@ -33,7 +33,9 @@ struct Refusal: Error {}
 /// The person could not be asked here now, as behind a locked screen. Not a no.
 struct Unavailable: LocalizedError {
     let errorDescription: String?
-    init(_ why: String) { errorDescription = why }
+    /// The prompt was up when that began, so the person had it before them.
+    let wasUp: Bool
+    init(_ why: String, wasUp: Bool = false) { (errorDescription, self.wasUp) = (why, wasUp) }
 }
 
 extension Approver {
@@ -82,27 +84,34 @@ final class TouchApprover: Approver {
         // One touch, whose context then uses the key for each space.
         var made: Unmanaged<CFError>?, failure: Error?
         guard let access = Touch.access(&made) else { throw WardError("Touch ID cannot be used now.") }
+        // Locked out, or with the lid closed, it fails without a sheet.
+        let couldAsk = LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         let done = DispatchSemaphore(value: 0)
         context.evaluateAccessControl(access, operation: .useKeyKeyExchange, localizedReason: reason) { ok, error in
             if !ok { failure = error ?? Refusal() }
             done.signal()
         }
         done.wait()
-        if let failure {
-            switch (failure as? LAError)?.code {
-            case .userCancel, .appCancel, .invalidContext, .authenticationFailed, .userFallback: throw Refusal()
-            // Locked, locked while it asked, the lid closed, or too many wrong fingers.
-            case .notInteractive, .systemCancel, .biometryNotAvailable, .biometryLockout, .biometryDisconnected:
-                throw Unavailable("Touch ID: \(failure.localizedDescription)")
-            default: throw WardError("Touch ID: \(failure.localizedDescription)")
-            }
-        }
+        if let failure { throw Self.meaning(of: failure, couldAsk: couldAsk) }
         let key: SecureEnclave.P256.KeyAgreement.PrivateKey
         do {
             key = try .init(dataRepresentation: handle, authenticationContext: context)
             return try unwrap(spaces, device: device, key: key)
         } catch let e as WardError { throw e }
         catch { throw WardError("The Touch ID key no longer works, as happens when fingerprints change. Run: ward recover") }
+    }
+
+    /// What it means that Touch ID failed. `couldAsk` is whether it could be used right before.
+    static func meaning(of failure: Error, couldAsk: Bool) -> Error {
+        let why = "Touch ID: \(failure.localizedDescription)"
+        switch (failure as? LAError)?.code {
+        case .userCancel, .appCancel, .invalidContext, .authenticationFailed, .userFallback: return Refusal()
+        // Locked: no sheet came up.
+        case .notInteractive: return Unavailable(why)
+        // Locked while it asked, the lid closed, or too many wrong fingers.
+        case .systemCancel, .biometryNotAvailable, .biometryLockout, .biometryDisconnected: return Unavailable(why, wasUp: couldAsk)
+        default: return WardError(why)
+        }
     }
 
     func begin() { prompt.begin() }

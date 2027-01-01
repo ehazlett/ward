@@ -1,4 +1,5 @@
 import CryptoKit
+import LocalAuthentication
 import XCTest
 @testable import WardCore
 
@@ -864,6 +865,44 @@ final class GuestTests: XCTestCase {
             }
             XCTAssertEqual(try XCTUnwrap(b.guestList[0].paused, way), 900, accuracy: 5)
             XCTAssertEqual(try get("A"), problem(.refused))
+        }
+    }
+
+    /// A prompt that was up troubled the person, also if Touch ID then ended it. One that never came up did not.
+    func testAPromptThatTouchIDEndedCounts() throws {
+        for wasUp in [true, false] {
+            approver.answer = {}
+            let b = try broker()
+            try ready(b)
+            let before = events(b, "failed").count
+            approver.answer = { throw Unavailable("Touch ID: ended.", wasUp: wasUp) }
+            for _ in 0..<3 {
+                XCTAssertNil(b.guestList[0].paused)
+                try asks(1) { XCTAssertEqual(try get("A"), problem(.cannotAsk)) }
+            }
+            let failed = events(b, "failed").dropFirst(before).map(\.detail)
+            if wasUp {
+                XCTAssertEqual(try XCTUnwrap(b.guestList[0].paused), 900, accuracy: 5)
+                try asks(0) { XCTAssertEqual(try get("A"), problem(.refused)) }
+                XCTAssertEqual(failed, Array(repeating: "global/default/A, through \(program): Touch ID: ended.", count: 3))
+            } else {
+                XCTAssertNil(b.guestList[0].paused)
+                XCTAssertEqual(failed, ["a read that nobody was asked about: A"])
+            }
+        }
+    }
+
+    func testWhatTouchIDsFailuresMean() {
+        func wasUp(_ code: LAError.Code, _ couldAsk: Bool) -> Bool? { (TouchApprover.meaning(of: LAError(code), couldAsk: couldAsk) as? Unavailable)?.wasUp }
+        for code in [LAError.Code.systemCancel, .biometryLockout, .biometryNotAvailable, .biometryDisconnected] {
+            XCTAssertEqual(wasUp(code, true), true); XCTAssertEqual(wasUp(code, false), false)
+        }
+        for could in [true, false] {
+            XCTAssertEqual(wasUp(.notInteractive, could), false)
+            for code in [LAError.Code.userCancel, .appCancel, .invalidContext, .authenticationFailed, .userFallback] {
+                XCTAssertTrue(TouchApprover.meaning(of: LAError(code), couldAsk: could) is Refusal)
+            }
+            XCTAssertTrue(TouchApprover.meaning(of: LAError(.biometryNotEnrolled), couldAsk: could) is WardError)
         }
     }
 

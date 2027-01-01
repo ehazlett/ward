@@ -402,8 +402,8 @@ public final class Broker {
             allow(next, with: keys)
         case .failure(let error):
             guard !next.settled else { break } // Taken down: it was answered elsewhere, or gave up.
-            if error is Unavailable {
-                next.guest?.prompted = false // Nobody saw one.
+            if let error = error as? Unavailable {
+                if !error.wasUp { next.guest?.prompted = false } // Nobody saw one.
                 if !next.here, phoneCanOpen(next) {
                     next.stuck = (error.localizedDescription, uptime() + options.retry)
                     noteShown()
