@@ -229,13 +229,15 @@ enum AgentProtocol {
 
 /// What the ward command, Herdr and a phone say to the broker, as JSON.
 public struct Request: Codable {
-    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest }
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, showNamed, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest }
     public var verb: Verb
     /// A key's or a variable's name.
     public var name: String?
     /// For rename: the name to give it.
     public var to: String?
     /// For move: the keys and variables, or none for all of `set`. They go to a space, `to`, or into or out of a set.
+    /// For showNamed: the variables, at least one. It is not `show`, as a Ward that doesn't know this would leave them
+    /// out there and give the whole set.
     public var names: [String]?
     public var intoSet: String?
     public var outOfSet: String?
@@ -248,9 +250,9 @@ public struct Request: Codable {
     public var always: Bool?
     public var data: Data?
     public var values: [String: String]?
-    /// For show: whether an unlock is enough, as it is for `variables`.
+    /// For show and showNamed: whether an unlock is enough, as it is for `variables`.
     public var useUnlock: Bool?
-    /// For show: what an automation says it is for.
+    /// For show and showNamed: what an automation says it is for.
     public var label: String?
     /// For removeMac: whether it keeps its keys.
     public var keep: Bool?
@@ -364,9 +366,10 @@ enum Control {
         case .addKey: r.items = [listed(try broker.addKey(name: name(), wire: q.data ?? Data(), space: place, always: q.always ?? false, for: caller), place)]
         case .setVariables: r.items = [listed(try broker.setVariables(q.values ?? [:], set: q.set ?? "default", space: place, always: q.always, for: caller), place)]
         case .variables: r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "run \"\(quotable(command(caller), max: 100))\"")
-        case .show:
-            r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "SHOW \(q.name.map { plain($0, max: 60) } ?? "the values")",
-                                            once: q.useUnlock != true, one: q.name)
+        case .show, .showNamed:
+            let names = q.verb == .show ? q.name.map { [$0] } : q.names ?? []
+            let what = names.map { Set($0).count == 1 ? plain($0[0], max: 60) : "them" } ?? "the values"
+            r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "SHOW \(what)", once: q.useUnlock != true, names: names)
         case .update:
             // Without a space named: this one's, or else the global one's.
             let kind: Item.Kind = q.name == nil ? .env : .ssh, wanted = q.name ?? q.set ?? "default"

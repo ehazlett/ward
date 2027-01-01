@@ -12,7 +12,7 @@ Keys and variables:
   set NAME...            Set variables (prompts for each value)
   set --file .env        Import variables from a file
   ls [NAME]              List keys and variables, without values
-  get [NAME]             Print a variable, or all of them
+  get [NAME...]          Print variables with one approval, or all of them
   run -- COMMAND...      Run a command with your variables set
   pub NAME               Print an SSH public key
   rename NAME NEW        Rename an SSH key
@@ -378,9 +378,17 @@ func main() throws {
         let i = try ask(.setVariables) { $0.values = values; $0.always = args.flags.contains("--always") ? true : nil }.items![0]
         print("Set \(values.keys.sorted().joined(separator: ", ")) in \(i.space)\(i.name == "default" ? "" : ", set \(i.name)")")
     case "get":
-        let name = args.words.count > 1 ? args.words[1] : nil
-        let quiet = args.flags.contains("--use-unlock"), values = try ask(.show) { $0.name = name; $0.useUnlock = quiet; $0.label = args.options["--as"] }.values!
+        let names = args.words.dropFirst().reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }, name = names.first, several = names.count > 1
+        let quiet = args.flags.contains("--use-unlock"), values = try ask(several ? .showNamed : .show) {
+            if several { $0.names = names } else { $0.name = name }
+            $0.useUnlock = quiet; $0.label = args.options["--as"]
+        }.values!
         if args.flags.contains("--json") { try printJSON(values) }
+        else if several {
+            // What reads the lines would take a part of a value for the whole, or for another variable.
+            if let n = names.first(where: { values[$0]!.contains(where: \.isNewline) }) { fail("The value of \(n) has a line break. Add --json to get them all.") }
+            for n in names { print("\(n)=\(values[n]!)") }
+        }
         else if let name, quiet { FileHandle.standardOutput.write(Data(values[name]!.utf8)) }
         else if let name { print(values[name]!) } else { for (k, v) in values.sorted(by: { $0.key < $1.key }) { print("\(k)=\(v)") } }
     case "update":

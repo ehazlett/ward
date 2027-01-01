@@ -121,7 +121,7 @@ final class SyncTests: XCTestCase {
     func within(_ space: String) -> Caller { Caller(pid: 0, command: "test", space: space, candidates: [space]) }
     /// A read with an unlock or an approval, and how often it asked.
     func read(_ m: Mac, _ one: String? = nil, _ set: String = "default", for who: Caller? = nil) throws -> [String: String] {
-        try m.broker.variables(set: set, in: nil, for: who ?? m.who, purpose: "x", one: one)
+        try m.broker.variables(set: set, in: nil, for: who ?? m.who, purpose: "x", names: one.map { [$0] })
     }
     func sign(_ m: Mac, _ key: Data) throws { _ = try m.broker.sign(Data("x".utf8), with: key, flags: 0, for: m.who) }
     func asks(_ m: Mac, _ n: Int, _ line: UInt = #line, _ body: () throws -> Void) rethrows {
@@ -259,6 +259,73 @@ final class SyncTests: XCTestCase {
         try asks(a, 1) { for _ in 0..<2 { XCTAssertEqual(try read(a, nil, for: who).filter { all[$0.key] != nil }, all) } }
         // One that both have: that of the space that stays is still approved.
         try asks(b, 1) { for _ in 0..<2 { XCTAssertEqual(try read(b, "S", for: who), ["S": "same"]) } }
+    }
+
+    func several(_ m: Mac, _ names: [String], _ set: String = "default", for who: Caller? = nil, once: Bool = false) throws -> [String: String] {
+        try m.broker.variables(set: set, in: nil, for: who ?? m.who, purpose: "SHOW them", once: once, names: names)
+    }
+
+    /// Two spaces of one name are one place to the person, with the names of both.
+    func testSeveralOfASpaceMadeTwiceAreReadAsOfOne() throws {
+        for once in [false, true] {
+            cloud.all = [:]; cloud.down = false
+            let (a, b) = try two(), (first, second) = try apart(a, b), who = within("sylo")
+            try first.set(["M": "first", "S": first === a ? "a" : "b"], "sylo"); try second.set(["N": "second", "S": second === a ? "a" : "b"], "sylo")
+            cloud.down = false
+            for m in [a, b, a] { m.lock(); m.sync() }
+            for m in [a, b] {
+                try asks(m, 1) { XCTAssertEqual(try several(m, ["S", "N", "M"], for: who, once: once), ["M": "first", "N": "second", "S": "b"]) }
+                XCTAssertTrue(m.approver.reasons.last!.hasPrefix(once ? "use S, N, M of sylo/default just this once, for " : "open S, N, M of sylo/default to your programs for 1 hour, for "), m.approver.reasons.last!)
+                XCTAssertEqual(try read(m, "S", for: who), ["S": "b"]) // The same as by itself.
+            }
+        }
+    }
+
+    /// That is not the same as one of them not being there.
+    func testSeveralOfASpaceThatCannotBeOpenedYet() throws {
+        let (_, b) = try two()
+        cloud.down = true
+        var ring = try b.home.load()
+        let i = try XCTUnwrap(ring.spaces.firstIndex { $0.name == "strata" })
+        XCTAssertNotNil(ring.spaces[i].wraps.removeValue(forKey: "b"))
+        try b.home.save(ring); try b.restart()
+        try asks(b, 0) {
+            XCTAssertThrowsError(try several(b, ["A", "S"], for: within("strata"))) {
+                XCTAssertEqual($0 as? WardError, WardError("strata was made on another Mac, which has not let this one open it yet. Unlock it there."))
+            }
+        }
+    }
+
+    /// What another Mac does to one of them while the person here is asked for several.
+    func testSeveralFailWhenAnotherMacChangesOne() throws {
+        let (a, b) = try two(), phone = WardTests.FakePhone()
+        try phone.pair(b.broker); try b.openAll(); a.sync()
+        func shift(_ how: Broker.Shift, always: Bool? = nil) throws { _ = try a.broker.shift(["A"], in: nil, of: ["global"], how, always: always, for: a.who); _ = a.broker.whenSynced() }
+        func always(_ on: Bool) throws { _ = try a.broker.setAlways(on, name: "default", kind: .env, space: "global", for: a.who); _ = a.broker.whenSynced() }
+        let changes: [(String, () throws -> Void, () throws -> Void)] = [
+            ("always", { try always(true) }, { try always(false) }),
+            ("removed", { try a.broker.removeVariable("A", set: "default", space: "global", for: a.who); _ = a.broker.whenSynced() }, { try a.set(["A": "1"]) }),
+            ("out of the set", { try shift(.into("s")) }, { try shift(.outOf("s")) }),
+        ]
+        for (name, change, undo) in changes { for undone in [false, true] { for byPhone in [false, true] {
+            let why = "\(name), undone: \(undone), by phone: \(byPhone)", gate = DispatchSemaphore(value: 0)
+            b.lock(); b.sync()
+            b.approver.answer = { gate.wait() }
+            let w = waiting(b) { try self.several(b, ["B", "A"]) }, id = b.broker.pending[0].id
+            let offer = try phone.ask(b.broker, .offer) { $0.request = id; $0.terms = 2 }.offer!, sealed = try phone.seal(offer)
+            try change(); b.sync()
+            if undone { try undo(); b.sync() }
+            if byPhone { XCTAssertThrowsError(try phone.ask(b.broker, .release) { $0.offer = offer.id; $0.sealed = sealed; $0.terms = 2 }, why) }
+            gate.signal()
+            isMeanwhile(_ = try w(), why)
+            b.approver.answer = {}
+            XCTAssertEqual(b.broker.holds, [], why)
+            if !undone { try undo(); b.sync() }
+        } } }
+        // For this once: all of them, or none.
+        b.lock(); b.sync()
+        b.approver.answer = { b.approver.answer = {}; try a.broker.removeVariable("A", set: "default", space: "global", for: a.who); _ = a.broker.whenSynced(); b.sync() }
+        XCTAssertThrowsError(try several(b, ["B", "A"], once: true)) { XCTAssertEqual(($0 as? WardError)?.kind, .notFound) }
     }
 
     /// The space is open and not one yet, and only one of the two has the set.
@@ -942,11 +1009,11 @@ final class SyncTests: XCTestCase {
             for v in ["X", "Y"] { XCTAssertNoThrow(try m.broker.list(v, set: "default", space: "global"), v) }
         }
         for (m, v) in [(a, "X"), (b, "Y")] {
-            XCTAssertEqual(try m.broker.variables(set: "default", in: nil, for: m.who, purpose: "x", one: v == "X" ? "Y" : "X").count, 1)
+            XCTAssertEqual(try m.broker.variables(set: "default", in: nil, for: m.who, purpose: "x", names: [v == "X" ? "Y" : "X"]).count, 1)
         }
         for m in [a, b] { for v in ["X", "Y"] {
             m.lock()
-            XCTAssertEqual(try m.broker.variables(set: "default", in: nil, for: m.who, purpose: "x", one: v).count, 1)
+            XCTAssertEqual(try m.broker.variables(set: "default", in: nil, for: m.who, purpose: "x", names: [v]).count, 1)
         } }
         // A space that this Mac cannot open yet.
         cloud.down = true; b.sync()
@@ -957,7 +1024,7 @@ final class SyncTests: XCTestCase {
         for space in ["strata", nil] {
             let who = Caller(pid: 0, command: "x", space: "strata", candidates: ["strata"])
             XCTAssertNoThrow(try b.broker.list("S", set: "default", space: "strata"))
-            XCTAssertThrowsError(try b.broker.variables(set: "default", in: space, for: who, purpose: "x", one: "S")) { XCTAssertEqual(($0 as? WardError)?.kind, .other) }
+            XCTAssertThrowsError(try b.broker.variables(set: "default", in: space, for: who, purpose: "x", names: ["S"])) { XCTAssertEqual(($0 as? WardError)?.kind, .other) }
         }
     }
 

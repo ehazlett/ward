@@ -37,7 +37,7 @@ final class HoldTests: XCTestCase {
     func sign(_ b: Broker, _ key: Data, _ who: Caller? = nil) throws { _ = try b.sign(Data("x".utf8), with: key, flags: 0, for: who ?? outside) }
     /// `ward get NAME --use-unlock`, or the whole set.
     func get(_ b: Broker, _ name: String? = nil, _ set: String = "default", in space: String? = nil, for who: Caller? = nil, once: Bool = false) throws -> [String: String] {
-        try b.variables(set: set, in: space, for: who ?? outside, purpose: "SHOW \(name ?? "the values")", once: once, one: name)
+        try b.variables(set: set, in: space, for: who ?? outside, purpose: "SHOW \(name ?? "the values")", once: once, names: name.map { [$0] })
     }
     func run(_ b: Broker, _ set: String = "default", for who: Caller? = nil) throws -> [String: String] {
         try b.variables(set: set, in: nil, for: who ?? outside, purpose: "run \"make\"")
@@ -614,6 +614,289 @@ final class HoldTests: XCTestCase {
             if v["version"] == nil { XCTAssertNil(try JSONDecoder.stable.decode(Reply.Status.self, from: data).holds) }
             else { XCTAssertNil(try JSONDecoder.stable.decode(Reply.Watched.self, from: data).holds) }
         }
+    }
+
+    // MARK: several variables by name
+
+    /// `ward get NAME NAME...`
+    func several(_ b: Broker, _ names: [String], _ set: String? = nil, in space: String? = nil, for who: Caller? = nil, once: Bool = false) throws -> [String: String] {
+        var q = Request(.showNamed)
+        (q.names, q.set, q.space, q.useUnlock) = (names, set, space, !once)
+        return try Control.answer(q, b, who ?? outside).values!
+    }
+
+    func testSeveralAskOnceAndOpenExactlyThose() throws {
+        let b = try broker(unlock: 1800), key = try add(b, "k")
+        try set(b, ["A": "1", "B": "2", "C": "3", "D": "4"]); try set(b, ["A": "p"], set: "prod"); try set(b, ["D": "s"], "strata")
+        try asks(1) { XCTAssertEqual(try several(b, ["C", "A", "C", "B"]), ["A": "1", "B": "2", "C": "3"]) }
+        XCTAssertEqual(approver.reasons.last, "open C, A, B of global/default to your programs for 30 minutes, for zsh to SHOW them")
+        XCTAssertEqual(what(b), ["global/default/A", "global/default/B", "global/default/C"]); XCTAssertEqual(b.unlocked, [:])
+        try asks(0) {
+            for n in ["A", "B", "C"] { _ = try get(b, n) }
+            for s in [["A", "B"], ["B", "C"], ["C", "B", "A"]] { XCTAssertEqual(Set(try several(b, s).keys), Set(s)) }
+        }
+        for h in b.holds { XCTAssertEqual(h.seconds, 1800, accuracy: 5) }
+        try asks(1) { _ = try get(b, "A", "prod") }
+        try asks(1) { try sign(b, key) }
+        try asks(1) { try set(b, ["A": "1"]) }
+        try asks(1) { _ = try get(b, "D", for: strata) }
+        b.lockNow(nil, for: outside)
+        // Some of them approved already: all are named, and begin anew.
+        _ = try get(b, "A"); Thread.sleep(forTimeInterval: 1.2)
+        try asks(1) { _ = try several(b, ["A", "D"]) }
+        XCTAssertTrue(approver.reasons.last!.hasPrefix("open A, D of global/default to"))
+        XCTAssertEqual(what(b), ["global/default/A", "global/default/D"])
+        XCTAssertEqual(b.holds[0].seconds, b.holds[1].seconds, accuracy: 0.01)
+        b.lockNow(nil, for: outside); XCTAssertEqual(what(b), [])
+        // One name, also twice, is as `show` has it.
+        for once in [false, true] {
+            b.lockNow(nil, for: outside); _ = try get(b, "A", once: once); let was = approver.reasons.last
+            b.lockNow(nil, for: outside); XCTAssertEqual(try several(b, ["A", "A"], once: once), ["A": "1"]); XCTAssertEqual(approver.reasons.last, was)
+        }
+        // An unlock is enough, and starts none.
+        _ = try b.unlock(nil, seconds: 60, for: outside)
+        try asks(0) { _ = try several(b, ["B", "C"]) }
+        XCTAssertEqual(what(b), b.holds.map(\.what)); XCTAssertFalse(what(b).contains("global/default/B"))
+    }
+
+    func testThePromptForSeveralSaysWhereEachIs() throws {
+        let b = try broker()
+        try set(b, ["A": "g", "B": "g", "C": "g"]); try set(b, ["A": "s", "B": "s", "X": "s"], "strata")
+        let who = "for Claude in strata to SHOW them", time = "to your programs for 1 hour"
+        for (names, said, opens) in [
+            (["X", "C"], "X of strata/default and C of global/default", ["global/default/C", "strata/default/X"]),
+            (["B", "A"], "B, A of strata/default and global/default", ["global/default/A", "global/default/B", "strata/default/A", "strata/default/B"]),
+            (["C", "X", "A"], "X, A of strata/default and C, A of global/default", ["global/default/A", "global/default/C", "strata/default/A", "strata/default/X"]),
+        ] {
+            b.lockNow(nil, for: outside)
+            let got = try several(b, names, for: strata)
+            XCTAssertEqual(approver.reasons.last, "open \(said) \(time), \(who)"); XCTAssertEqual(what(b), opens)
+            XCTAssertEqual(got, Dictionary(uniqueKeysWithValues: names.map { ($0, $0 == "C" ? "g" : "s") }))
+            _ = try several(b, names, for: strata, once: true)
+            XCTAssertEqual(approver.reasons.last, "use \(said) just this once, \(who)")
+        }
+    }
+
+    func testSeveralAreAllThereOrNobodyIsAsked() throws {
+        let b = try broker()
+        _ = try add(b, "KEY"); try set(b, ["A": "1", "B": "2"]); try set(b, ["P": "p", "Q": "q"], set: "prod")
+        let hint = " What is asked for together has to be in one set: ward update A P --set NAME"
+        for unlocked in [false, true] {
+            b.lockNow(nil, for: outside)
+            if unlocked { _ = try b.unlock(nil, seconds: nil, for: outside) }
+            try asks(0) {
+                for (names, set, said) in [
+                    (["A", "NO", "NEITHER"], nil, "There is no variable NO in global."), (["KEY", "A"], nil, "There is no variable KEY in global."),
+                    (["A", "P"], nil, "There is no variable P in global. It is in the set prod." + hint), (["A", "P"], "prod", "There is no variable A in global, set prod. It is in no set." + hint),
+                    (["P", "Q"], nil, "There is no variable P in global. They are in the set prod: add --set prod"),
+                    (["A", "B"], "prod", "There is no variable A in global, set prod. They are in no set: leave out --set."),
+                ] as [([String], String?, String)] {
+                    XCTAssertThrowsError(try several(b, names, set)) { XCTAssertEqual($0 as? WardError, WardError(said, .notFound)) }
+                }
+                for names in [[], nil] as [[String]?] {
+                    var q = Request(.showNamed); (q.names, q.useUnlock) = (names, true)
+                    XCTAssertThrowsError(try Control.answer(q, b, outside)) { XCTAssertEqual($0 as? WardError, WardError("Say which variables.")) }
+                }
+            }
+        }
+        // What the hint says to do works.
+        _ = try b.shift(["A", "P"], in: nil, of: ["global"], .into("both"), always: nil, for: outside)
+        XCTAssertEqual(try several(b, ["A", "P"], "both"), ["A": "1", "P": "p"])
+    }
+
+    func testNamesThatDoNotFitInOnePromptAreRefused() throws {
+        let b = try broker()
+        func name(_ c: String, _ n: Int) -> String { String(repeating: c, count: n) }
+        /// What is left for the names, and what is between them.
+        func room(_ rest: String) -> Int { 160 - "open \(rest) to your programs for 59 minutes, for 0123456789 to SHOW them".count }
+        let one = room(" of global/default") - 2, two = room(" of strata/default and  of global/default")
+        let here = [name("A", 20), name("B", one - 20)], over = [name("A", 20), name("C", one - 19)]
+        let apart = [name("X", 20), name("Y", two - 20)], overApart = [name("X", 20), name("Z", two - 19)]
+        try set(b, Dictionary(uniqueKeysWithValues: (here + [over[1], apart[1], overApart[1]]).map { ($0, "1") })); try set(b, [apart[0]: "1"], "strata")
+        let long = Caller(pid: 0, command: String(repeating: "x", count: 300)), marks = Caller(pid: 0, command: "e" + String(repeating: "\u{301}", count: 300))
+        let inStrata = Caller(pid: 0, command: "x", agent: String(repeating: "Agent", count: 30), space: "strata", candidates: ["strata"])
+        for state in ["locked", "approved", "unlocked"] {
+            b.lockNow(nil, for: outside)
+            if state == "approved" { _ = try run(b, for: strata) }
+            if state == "unlocked" { _ = try b.unlock(nil, seconds: nil, for: strata) }
+            let open = what(b)
+            for once in [true, false] {
+                for (names, callers) in [(over, [outside, long, marks, strata]), (overApart, [strata, inStrata])] { for who in callers {
+                    try asks(0) { XCTAssertThrowsError(try several(b, names, for: who, once: once)) {
+                        let place = names == over ? "global/default" : "strata/default and global/default"
+                        XCTAssertEqual($0 as? WardError, WardError("Those names are too long to show in one prompt, with where they are: \(place). Ask for fewer at a time, or for the whole set."))
+                    } }
+                    XCTAssertEqual(what(b), open)
+                } }
+                for (names, callers) in [(here, [outside, long, marks, strata]), (apart, [strata, inStrata])] { for who in callers {
+                    if state == "locked" { b.lockNow(nil, for: outside) }
+                    try asks(once || state == "locked" ? 1 : 0) { XCTAssertEqual(try several(b, names, for: who, once: once).count, 2) }
+                    guard once || state == "locked" else { continue }
+                    let said = approver.reasons.last!
+                    XCTAssertLessThanOrEqual(said.unicodeScalars.count, 160); XCTAssertTrue(said.hasSuffix(" to SHOW them"), said)
+                    XCTAssertTrue(said.hasPrefix(once ? "use " : "open ") && said.contains(once ? " just this once, for " : " to your programs for 1 hour, for "), said)
+                    for n in names { XCTAssertTrue(said.contains(n), said) }
+                    if [long, marks, inStrata].contains(who) { XCTAssertEqual(said.unicodeScalars.count, 160); XCTAssertTrue(said.contains("… to SHOW them")) }
+                } }
+            }
+        }
+        // The same names fit from outside a space, and not from where they are in both.
+        try set(b, [here[0]: "s", here[1]: "s"], "strata")
+        XCTAssertNoThrow(try several(b, here)); XCTAssertThrowsError(try several(b, here, for: strata)); XCTAssertNoThrow(try several(b, here, in: "global", for: strata))
+        // One character can have any number of marks, which take up room too.
+        let odd = "web" + String(repeating: "\u{301}", count: 90)
+        try set(b, ["A": "1", "B": "2"], odd)
+        try asks(0) { XCTAssertThrowsError(try several(b, ["A", "B"], in: odd)) }
+    }
+
+    func testSeveralAreForOnceWhereOneOfThemIs() throws {
+        let b = try broker()
+        try set(b, ["A": "1", "B": "2", "V": "v"]); try set(b, ["P": "p", "Q": "q"], set: "prod", always: true); try set(b, ["S": "s", "T": "t"], "strata")
+        try set(b, ["L": "l", "M": "m"], set: "lax"); _ = try b.shift(["M"], in: "lax", of: ["global"], .into("strict"), always: true, for: outside)
+        for unlocked in [false, true] {
+            b.lockNow(nil, for: outside)
+            if unlocked { _ = try b.unlock("strata", seconds: nil, for: outside) } else { _ = try run(b); _ = try get(b, "L", "lax"); _ = try run(b, for: strata) }
+            let open = what(b)
+            for (names, set, space, once) in [(["A", "B"], nil, nil, true), (["P", "Q"], "prod", nil, false), (["L", "M"], "lax", nil, false), (["S", "T"], nil, "strata", false)] as [([String], String?, String?, Bool)] {
+                try asks(2) { for _ in 0..<2 { XCTAssertEqual(try several(b, names, set, in: space, once: once).count, 2) } }
+                XCTAssertTrue(approver.reasons.last!.hasPrefix("use \(names.joined(separator: ", ")) of \(space ?? "global")/\(set ?? "default") just this once, for "), approver.reasons.last!)
+                XCTAssertEqual(what(b), open)
+            }
+        }
+    }
+
+    func testSeveralFailWhenOneChangesMeanwhile() throws {
+        let setup = try broker()
+        try set(setup, ["A": "1", "B": "2"]); try set(setup, ["X": "x"], "strata")
+        let b = try broker(hold: 30, prompts: false)
+        func yes(_ work: @escaping () throws -> Void) throws { let w = waiting(b, work); try b.approve(b.pending.last!.id); try w() }
+        func shift(_ how: Broker.Shift, of space: String = "global") throws { try yes { _ = try b.shift(["A"], in: nil, of: [space], how, always: nil, for: self.outside) } }
+        func always(_ on: Bool) throws { try yes { _ = try b.setAlways(on, name: "default", kind: .env, space: "global", for: self.outside) } }
+        let changes: [(String, gone: Bool, () throws -> Void, () throws -> Void)] = [
+            ("removed", true, { try yes { try b.removeVariable("A", set: "default", space: "global", for: self.outside) } }, { try yes { try self.set(b, ["A": "1"]) } }),
+            ("out of the set", true, { try shift(.into("s")) }, { try shift(.outOf("s")) }),
+            ("moved", true, { try shift(.space("strata")) }, { try shift(.space("global"), of: "strata") }),
+            ("always", false, { try always(true) }, { try always(false) }),
+        ]
+        for (name, gone, change, undo) in changes { for undone in [false, true] {
+            let opens = waiting(b) { try self.several(b, ["B", "A"]) }, once = waiting(b) { try self.several(b, ["B", "A"], once: true) }, id = b.pending[1].id
+            try change(); if undone { try undo() }
+            XCTAssertThrowsError(try opens(), name) { XCTAssertEqual($0 as? WardError, Broker.changedSince, name) }
+            try b.approve(id)
+            if gone, !undone { XCTAssertThrowsError(try once(), name) { XCTAssertEqual(($0 as? WardError)?.kind, .notFound, name) } } else { XCTAssertEqual(try once(), ["A": "1", "B": "2"], name) }
+            XCTAssertEqual(what(b), [], name); XCTAssertEqual(b.pending, [], name)
+            if !undone { try undo() }
+            // And one that lasts ends for that one alone, or for both where it is the set that changed.
+            let again = waiting(b) { try self.several(b, ["B", "A"]) }; try b.approve(b.pending[0].id); _ = try again()
+            try change(); XCTAssertEqual(what(b), gone ? ["global/default/B"] : [], name)
+            try undo(); b.lockNow(nil, for: outside)
+        } }
+    }
+
+    func testAnAnswerForSeveralAnswersWhatIsInIt() throws {
+        let setup = try broker(), phone = FakePhone()
+        try set(setup, ["A": "1", "B": "2", "C": "3"]); try phone.pair(setup)
+        for no in [true, false] {
+            let b = try broker(prompts: false)
+            let first = waiting(b) { try self.several(b, ["A", "B"]) }, id = b.pending[0].id
+            let within = [["A"], ["B"], ["B", "A"]].map { n in waiting(b) { try self.several(b, n) } }
+            let others = [["A", "C"], ["C"]].map { n in waiting(b) { try self.several(b, n) } } + [waiting(b) { try self.several(b, ["A", "B"], once: true) }, waiting(b) { try self.run(b) }]
+            try no ? b.deny(id) : b.approve(id)
+            for w in [first] + within {
+                if no { XCTAssertThrowsError(try w()) { XCTAssertEqual($0 as? WardError, WardError("Refused.", .denied)) } } else { _ = try w() }
+            }
+            XCTAssertEqual(b.pending.count, others.count)
+            XCTAssertEqual(what(b), no ? [] : ["global/default/A", "global/default/B"])
+            // An unlock, here from a phone whose app knows nothing of these, lets all go but what is for once.
+            try phone.unlock(b)
+            for (i, w) in others.enumerated() where i != 2 { _ = try w() }
+            XCTAssertEqual(b.pending.map(\.once), [true])
+            try b.deny(b.pending[0].id); XCTAssertThrowsError(try others[2]())
+        }
+    }
+
+    func testWhatWaitsAndTheLogNameEachOfSeveral() throws {
+        let setup = try broker()
+        try set(setup, ["A": "hunter2", "B": "hunter2"]); try set(setup, ["B": "hunter2"], "strata")
+        let b = try broker(prompts: false)
+        for (once, effect) in [(false, "hold"), (true, nil)] as [(Bool, String?)] {
+            let w = waiting(b) { try self.several(b, ["A", "B"], for: self.strata, once: once) }, p = b.pending[0], said = "B of strata/default and A, B of global/default"
+            XCTAssertEqual(p.purpose, "use \(said) to SHOW them"); XCTAssertEqual(p.effect, effect); XCTAssertEqual(p.once, once); XCTAssertEqual(p.seconds, 3600)
+            try b.approve(p.id); _ = try w()
+            XCTAssertEqual(b.log(last: 1).map { "\($0.event) \($0.who): \($0.detail)" }, ["read Claude in strata: \(said): SHOW them"])
+            b.lockNow(nil, for: outside)
+        }
+        XCTAssertEqual(b.log(last: 50).filter { $0.event == "approved" }.map(\.detail), ["global/default/A, global/default/B, strata/default/B for 1 hour"])
+        XCTAssertFalse(b.log(last: 50).contains { $0.detail.contains("hunter2") })
+    }
+
+    /// Only an app that says it shows all of the text gets a request for several.
+    func testWhichPhonesAnswerForSeveral() throws {
+        func watch(_ b: Broker, _ p: FakePhone, _ terms: Int?) throws -> [Pending] { try p.ask(b, .watch) { $0.terms = terms }.state!.pending }
+        func answer(_ b: Broker, _ p: FakePhone, _ id: String, _ terms: Int?, then: Int?? = nil) throws {
+            let o = try p.ask(b, .offer) { $0.request = id; $0.terms = terms }.offer!, sealed = try p.seal(o)
+            if let then { _ = try watch(b, p, then) }
+            _ = try p.ask(b, .release) { $0.offer = o.id; $0.sealed = sealed; $0.terms = then ?? terms }
+        }
+        let setup = try broker(), new = FakePhone(), old = FakePhone(), lock = NSLock()
+        try set(setup, ["A": "1", "B": "2"]); try new.pair(setup, name: "New"); try old.pair(setup, name: "Old")
+        for (p, n, terms) in [(new, 1, 2), (old, 2, 1)] as [(FakePhone, UInt8, Int)] {
+            _ = try p.ask(setup, .push) { ($0.token, $0.app, $0.sandbox, $0.terms) = (Data(repeating: n, count: 32), "io.example.app", true, terms) }
+        }
+        var sent: [String] = [], o = Broker.Options()
+        func told() -> [String] { lock.withLock { sent.sorted() } }
+        (o.hold, o.prompts, o.tell) = (8, false, 0.1)
+        var b = try Broker(home: home, approver: approver, options: o, push: { to, _, id, _, _ in lock.withLock { sent.append("\(to.token.prefix(2)) \(id)") } })
+        for once in [false, true] {
+            for (terms, then) in [(2, nil), (2, .some(1)), (3, nil)] as [(Int, Int??)] {
+                let w = waiting(b) { try self.several(b, ["A", "B"], once: once) }, p = b.pending[0]
+                XCTAssertEqual(try watch(b, new, terms), [p]); XCTAssertEqual(p.purpose, "use A, B of global/default to SHOW them")
+                for (phone, less) in [(old, nil), (old, 1), (new, nil), (new, 1)] as [(FakePhone, Int?)] {
+                    XCTAssertEqual(try watch(b, phone, less), [])
+                    for kind in [Phone.Ask.Kind.offer, .deny] {
+                        XCTAssertThrowsError(try phone.ask(b, kind) { $0.request = p.id; $0.terms = less }) { XCTAssertEqual($0 as? WardError, WardError("Nothing waits with the id \(p.id).")) }
+                    }
+                }
+                _ = try watch(b, new, 2)
+                for _ in 0..<300 where told().isEmpty { usleep(10000) }
+                XCTAssertEqual(told(), ["01 \(p.id)"]); lock.withLock { sent = [] }
+                try answer(b, new, p.id, terms, then: then)
+                XCTAssertEqual(try w(), ["A": "1", "B": "2"])
+                XCTAssertEqual(what(b), once ? [] : ["global/default/A", "global/default/B"]); XCTAssertEqual(b.unlocked, [:])
+                for h in b.holds { XCTAssertEqual(h.seconds, 3600, accuracy: 5) }
+                b.lockNow(nil, for: outside)
+            }
+        }
+        var w = waiting(b) { try self.several(b, ["A", "B"]) }
+        _ = try new.ask(b, .deny) { $0.request = b.pending[0].id; $0.terms = 2 }
+        XCTAssertThrowsError(try w()) { XCTAssertEqual(($0 as? WardError)?.kind, .denied) }
+        // All else is for both.
+        for work in [{ _ = try self.get(b, "A") }, { _ = try self.several(b, ["A", "A"]) }, { _ = try self.run(b) }, { _ = try self.get(b, "A", once: true) }] as [() throws -> Void] {
+            let w = waiting(b, work), id = b.pending[0].id
+            XCTAssertEqual(try watch(b, old, nil), b.pending); XCTAssertEqual(try watch(b, new, 2), b.pending)
+            try answer(b, old, id, nil); try w(); b.lockNow(nil, for: outside)
+        }
+        _ = try watch(b, old, 1); _ = try watch(b, new, 2)
+
+        // Touch ID can't ask: a phone that can be shown it has its turn, and without one it is over at once.
+        let hint = " A phone can answer this if its app supports it. If you have just updated the app, open it once."
+        approver.answer = { throw Unavailable("It is locked.") }
+        b = try broker(hold: 1.5)
+        XCTAssertThrowsError(try several(b, ["A", "B"])) { XCTAssertEqual($0 as? WardError, WardError("Nobody answered in 1 seconds. This Mac could not ask: It is locked." + hint, .timedOut)) }
+        b = try broker()
+        w = waiting(b) { try self.several(b, ["A", "B"]) }
+        try answer(b, new, b.pending[0].id, 2); XCTAssertEqual(try w().count, 2); b.lockNow(nil, for: outside)
+        _ = try watch(b, new, 1)
+        let start = Date()
+        XCTAssertThrowsError(try several(b, ["A", "B"])) { XCTAssertEqual($0 as? WardError, WardError("It is locked." + hint, .cannotAsk)) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        // Others say nothing of it, nor does this where no phone is paired.
+        b = try broker(hold: 1)
+        XCTAssertThrowsError(try get(b, "A")) { XCTAssertEqual($0 as? WardError, WardError("Nobody answered in 1 seconds. This Mac could not ask: It is locked.", .timedOut)) }
+        approver.answer = {}
+        try b.unpair("New", for: outside); try b.unpair("Old", for: outside)
+        approver.answer = { throw Unavailable("It is locked.") }
+        XCTAssertThrowsError(try several(b, ["A", "B"])) { XCTAssertEqual($0 as? WardError, WardError("It is locked.", .cannotAsk)) }
     }
 
     /// Uses, changes and locks from many programs at a time: all get an answer, and none more than it may.
