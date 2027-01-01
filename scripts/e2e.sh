@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 swift build --build-path .build-testing -Xswiftc -DWARD_TESTING --product ward --quiet
 W=$PWD/.build-testing/debug/ward
+command -v go >/dev/null || { echo "Go is needed for the VMs' client: https://go.dev/dl" >&2; exit 1; }
 T=$(mktemp -d /tmp/ward-e2e.XXXX)
 export WARD_HOME=$T/w
 pids=()
@@ -173,6 +174,77 @@ ok "pending names the set before the command" "$("$W" pending)" ": use global/de
 ok "watch says what a yes does" "$("$W" watch | python3 -c 'import json,sys; p=json.load(sys.stdin)["pending"][0]; print(p["effect"], p["once"], p["seconds"], p["spaces"])')" "hold False 3600 ['global']"
 "$W" deny "$("$W" pending | head -1 | cut -d' ' -f1)" >/dev/null; wait $DENIED; ok "a denied run does not start" "$(cat "$T/denied")$("$W" pending)" "exit 1"; stop
 serve --no-prompt --hold 1s; ok "nobody answering has its code" "$(code "$W" get TOKEN --use-unlock --global)" "exit 5"; stop
+
+# VMs: the client that runs in one, built for this Mac, and a relay in between as a VM platform has.
+(cd guest && go build -trimpath -o "$T/vm/ward" .)
+cat >"$T/relay.py" <<'PY'
+import os, socket, sys, threading
+there, here = sys.argv[1:]
+if os.path.exists(here): os.unlink(here)
+s = socket.socket(socket.AF_UNIX); s.bind(here); s.listen(64)
+def pump(a, b):
+    try:
+        while data := a.recv(65536): b.sendall(data)
+    except OSError: pass
+    try: b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def serve(c):
+    with c, socket.socket(socket.AF_UNIX) as w:
+        try: w.connect(there)
+        except OSError: return
+        t = threading.Thread(target=pump, args=(c, w)); t.start(); pump(w, c)
+        try: c.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        t.join()
+while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+PY
+python3 "$T/relay.py" "$WARD_HOME/guest/dev.sock" "$T/vm.sock" & pids+=($!)
+for _ in $(seq 50); do [ -S "$T/vm.sock" ] && break; sleep 0.1; done
+vm() { WARD_SOCKET=$T/vm.sock "$T/vm/ward" "$@"; }
+serve
+ok "no VM yet" "$("$W" guest ls)$(code vm get TOKEN)" "VM NAMEexit 7"
+ok "allow a VM" "$("$W" guest allow dev TOKEN PLAIN --global)" "$WARD_HOME/guest/dev.sock"
+ok "its prompt has all of it" "$(tail -1 "$T/prompts")" "PROMPT let VM dev read UNTIL REVOKED, each for 1 hour per yes, from global/default: TOKEN, PLAIN (asked by "
+ok "a VM reads it" "$(vm get TOKEN)" "hunter2"
+ok "its prompt names the VM first" "$(tail -1 "$T/prompts" | tr A-Z a-z)" "prompt open token of global/default to vm dev for 1 hour, through python"
+before=$(asked); ok "and again without asking" "$(vm get TOKEN)$(( $(asked) - before ))" "hunter20"
+ok "another asks for itself" "$(vm get PLAIN)$(( $(asked) - before ))" "a b1"
+ok "the Mac's own programs still ask" "$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "hunter22"
+ok "status lists a VM's apart" "$("$W" status)" "Approved  VM dev: global/default/TOKEN, "
+"$W" lock >/dev/null; vm get TOKEN >/dev/null
+ok "ls does not mark it" "$("$W" ls | grep -c approved || true)" 0
+ok "guest ls" "$("$W" guest ls | grep TOKEN)" "approved, "
+ok "guest ls --json" "$("$W" guest ls --json | python3 -c 'import json,sys; print([(p["name"], p["state"]) for p in json.load(sys.stdin)["guests"][0]["permissions"]])')" "[('PLAIN', 'not checked'), ('TOKEN', 'ok')]"
+before=$(asked); ok "what is not allowed looks the same" "$(code vm get KEY)$(code vm get NOPE)$(( $(asked) - before ))" "exit 3exit 30"
+ok "the socket knows no command" "$(printf '{"verb":"status"}\n' | nc -U "$WARD_HOME/guest/dev.sock")" '{"error":"bad request"}'
+"$W" guest allow dev TOKEN --global --always >/dev/null; before=$(asked)
+ok "always asks each time" "$(vm get TOKEN)$(vm get TOKEN)$(( $(asked) - before ))" "hunter2hunter22"
+ok "the log has the VM" "$("$W" log 3)" "VM dev: global/default/TOKEN, through "
+python3 -c "print('LONG=' + 'é\"x' * (1 << 18), end='')" >"$T/long.env" # A MiB, in quotes that stay as they are.
+"$W" set --file "$T/long.env" --global >/dev/null; "$W" guest allow dev LONG --global >/dev/null
+ok "a long value arrives whole" "$(vm get LONG | shasum)" "$("$W" get LONG --global | shasum)"
+stop; serve
+ok "a restart needs nothing done" "$(vm get TOKEN)" "hunter2"
+ok "revoke one" "$("$W" guest revoke dev LONG)$(code vm get LONG)" "may no longer read LONG.exit 3"
+"$W" rm LONG --global >/dev/null # Too long for a command's environment.
+ok "revoke the VM" "$("$W" guest revoke dev)$(code vm get TOKEN)$(ls "$WARD_HOME/guest")" "may read nothing any more.exit 7"
+ok "revoke of none" "$("$W" guest revoke dev 2>&1 || true)" "No VM named dev"
+"$W" guest allow dev TOKEN --global >/dev/null; stop
+export WARD_TEST_ANSWER=no; serve; unset WARD_TEST_ANSWER
+ok "a refusal has its code" "$(code vm get TOKEN)" "exit 4"; before=$(asked)
+ok "and a while without asking" "$(code vm get TOKEN)$(( $(asked) - before ))$("$W" guest ls)" "exit 40dev  $WARD_HOME/guest/dev.sock
+  paused, "; stop
+export WARD_TEST_ANSWER=locked; serve; unset WARD_TEST_ANSWER; ok "a locked Mac has its code" "$(code vm get TOKEN)" "exit 6"; stop
+export WARD_TEST_ANSWER=wait; serve; unset WARD_TEST_ANSWER
+WARD_SOCKET=$T/vm.sock "$T/vm/ward" get TOKEN >/dev/null 2>&1 & VM=$!
+for _ in $(seq 50); do [ "$(asked)" = 1 ] && break; sleep 0.1; done
+ok "pending names the VM" "$("$W" pending)" "VM dev: read TOKEN from global/default, through "
+kill $VM; wait $VM 2>/dev/null || true; sleep 2
+ok "a client that is stopped takes its prompt down" "$(tail -1 "$T/prompts")$("$W" pending)" "TAKEN DOWN"; stop
+serve --hold 1s --no-prompt; ok "nobody answering a VM" "$(code vm get TOKEN)" "exit 5"; stop
+ok "no Ward" "$(code vm get TOKEN)" "exit 7"
+echo '{' >"$WARD_HOME/guests.json"; serve
+ok "a damaged file of VMs stops nothing" "$("$W" guest ls)$("$W" pub one)" "guests-damaged.json"; stop
 
 echo '{' >"$WARD_HOME/keyring.json"
 ok "a damaged keyring says what to do" "$("$W" serve 2>&1 || true)" "recover --from-copy"
