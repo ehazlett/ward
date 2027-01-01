@@ -21,6 +21,7 @@ space's value is used. Git worktrees use their repository's space. Without Herdr
 | --- | --- |
 | `ssh`, `git` | that SSH key, for an hour |
 | `ward get NAME --use-unlock` | that variable of that set, for an hour |
+| `ward get NAME NAME... --use-unlock` | each of those variables of that set, for an hour |
 | `ward run`, `ward get --use-unlock` | the variables in the set at that moment, for an hour |
 | `ward add`, `ward set`, `ward update --always` | that one change |
 | `ward unlock` | everything in the space and in `global`, for an hour |
@@ -32,9 +33,9 @@ During that hour, any of your programs can use what you approved. Ward doesn't a
 for the last three rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
 `ward run` ask again.
 
-To approve several things at once, use a whole set with `ward run` or `ward get --json --use-unlock`, or open everything
-with `ward unlock`, such as before adding many keys. `ward status` and `ward ls` show what is approved and for how long,
-and `ward lock` ends it.
+To approve several things at once, name the variables with `ward get`, use a whole set with `ward run` or
+`ward get --json --use-unlock`, or open everything with `ward unlock`, such as before adding many
+keys. `ward status` and `ward ls` show what is approved and for how long, and `ward lock` ends it.
 
 ## Sets
 
@@ -119,6 +120,7 @@ Sync only works in the signed app that Homebrew installs.
 ```sh
 ward ls NAME --global --set default                  # check that a variable exists; never asks
 ward get NAME --global --set default --use-unlock    # print the value; asks unless it is approved or unlocked
+ward get A B C --global --set default --use-unlock   # print several as NAME=value lines; asks once for all of them
 ward get --global --set default --use-unlock --json  # print the whole set as {"NAME": "value"}
 ward ls --json                                       # list everything, without values
 ```
@@ -127,11 +129,21 @@ Pass the space and set explicitly so your script works the same from any termina
 
 - `--as TEXT` names what an automation asks for, such as `--as "Nightly build"`. Prompts, notifications and the log
   then show that in place of "swamp". Ward ignores it from other programs, and when a coding agent is behind it.
-- `get` asks for Touch ID on every call unless you add `--use-unlock`. That also drops the trailing newline.
-- With `--use-unlock`, each variable asks once in an hour. To be asked once for all of them, read the whole set with
-  `--json`, or run `ward unlock` first. If nobody is there to answer, the call fails.
+- `get` asks for Touch ID on every call unless you add `--use-unlock`. That also drops the trailing newline of a
+  single variable.
+- With `--use-unlock`, each variable asks once in an hour. To be asked once for several, name them in one call, read the
+  whole set with `--json`, or run `ward unlock` first. If nobody is there to answer, the call fails.
 - Sets marked `--always` and spaces you aren't in ask on every call regardless. Reading the whole set at once helps
   there as well.
+- When you name several, the prompt shows every name, and one approval covers exactly those. With `--use-unlock`, each
+  can then be read by itself for the hour. If one of them asks every time, the whole request is for that one time.
+- Several variables have to be in one set. If one isn't there, the call fails without asking. To put them in one:
+  `ward update A B --set NAME`.
+- The whole prompt has to fit in 160 characters, with the space and the set. That is about five names. A name that is
+  both in your space and in `global` is shown for each, so it counts twice. If they don't fit, Ward refuses without
+  asking: ask for fewer at a time, or for the whole set.
+- Several variables are printed on a line each, so if a value has a line break, the call fails unless you add `--json`. The whole set
+  doesn't check that, so use `--json` there too.
 - Without `--set`, `ls NAME` looks through SSH keys and every set.
 
 `ls --json` returns a list. Variables look like this, where `name` is the set:
@@ -257,6 +269,10 @@ each; see `Sources/WardCore/Phone.swift` for the format.
   `ward guest allow` can be approved there as well. With another app, each approval is for a single read, and
   `ward guest allow` isn't shown. After updating the app, open it once so that Ward knows. Revoking takes the Mac, or
   SSH.
+- A request for several variables by name needs an app that supports it, which shows every name at any text size. Other
+  apps aren't shown the request or told of it, and if Touch ID isn't available, it fails at once. Until yours supports
+  it, answer at the Mac, or unlock the space from the app, which is enough for a request with `--use-unlock` but opens
+  everything in the space.
 - If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a
   paired phone.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
