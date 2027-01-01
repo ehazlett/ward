@@ -39,7 +39,9 @@ public enum Phone {
         public var notices: Data?
         /// The newest kind of yes that the app can show, sent with every ask. 1: it knows `Pending.effect` with
         /// both its values, and `Hold.who`. Without it a VM's read is given only once, and letting a VM read is
-        /// neither shown nor can be answered.
+        /// neither shown nor can be answered. 2: also, it shows the whole of `Pending.purpose`, uncut, at every text
+        /// size, before it lets the person say yes. Without it a request for several variables by name is neither
+        /// shown nor can be answered.
         public var terms: Int?
         public init(_ kind: Kind) { self.kind = kind }
     }

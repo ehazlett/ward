@@ -156,7 +156,7 @@ final class WardTests: XCTestCase {
         do { try body(); return nil } catch { return (error as? WardError)?.kind ?? .other }
     }
     func show(_ b: Broker, _ name: String?, _ space: String? = nil, set: String = "default", unlock: Bool = true, for who: Caller? = nil) throws -> [String: String] {
-        try b.variables(set: set, in: space, for: who ?? outside, purpose: "SHOW it", once: !unlock, one: name)
+        try b.variables(set: set, in: space, for: who ?? outside, purpose: "SHOW it", once: !unlock, names: name.map { [$0] })
     }
 
     func testReadingWithAnUnlockAsksOnlyWhileLocked() throws {
@@ -611,7 +611,7 @@ final class WardTests: XCTestCase {
         XCTAssertEqual(read(b, "one")?["A"], "new")
         XCTAssertEqual(read(b, "two"), ["A": "new", "D": "4"])
         XCTAssertNil(read(b, "one")?["D"])
-        XCTAssertEqual(try b.variables(set: "two", in: nil, for: outside, purpose: "x", one: "A"), ["A": "new"])
+        XCTAssertEqual(try b.variables(set: "two", in: nil, for: outside, purpose: "x", names: ["A"]), ["A": "new"])
         XCTAssertEqual(read(try broker(), "two"), ["A": "new", "D": "4"]) // It is saved.
 
         // Out of the set that has the value, then of its last.
@@ -662,7 +662,7 @@ final class WardTests: XCTestCase {
         try shift(b, ["A"], .into("loose"))
         XCTAssertEqual(asks { _ = read(b, "loose"); _ = read(b, "loose") }, 2)
         try set(b, ["C": "3"], "global", set: "loose")
-        XCTAssertEqual(try asks { _ = try b.variables(set: "loose", in: nil, for: outside, purpose: "x", one: "C") }, 0) // Not one of those.
+        XCTAssertEqual(try asks { _ = try b.variables(set: "loose", in: nil, for: outside, purpose: "x", names: ["C"]) }, 0) // Not one of those.
         XCTAssertTrue(try b.list("A", set: "loose")[0].item.always)
         XCTAssertFalse(try b.list("C", set: "loose")[0].item.always)
         XCTAssertEqual(try asks { try set(b, ["A": "4"], "global", set: "loose") }, 1)

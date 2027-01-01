@@ -111,14 +111,16 @@ public final class Broker {
         let reason: String
         /// It is ssh's, which tries its next key at once when one is refused.
         let quietly: Bool
+        /// The least `Phone.Ask.terms` of a phone that may be shown it, and so answer it.
+        let least: Int
         var keys: [String: SymmetricKey]? { didSet { noteEnd() } }
         var failure: Error? { didSet { noteEnd() } }
         /// When it was answered, or given up.
         private(set) var ended: Double?
         private func noteEnd() { if ended == nil, settled { ended = uptime() } }
         var chosen: Bool
-        init(info: Pending, needs: [Space], kind: Kind, reason: String, quietly: Bool, deadline: Double, chosen: Bool) {
-            (self.info, self.needs, self.kind, self.reason, self.quietly, self.deadline, self.chosen) = (info, needs, kind, reason, quietly, deadline, chosen)
+        init(info: Pending, needs: [Space], kind: Kind, reason: String, quietly: Bool, least: Int, deadline: Double, chosen: Bool) {
+            (self.info, self.needs, self.kind, self.reason, self.quietly, self.least, self.deadline, self.chosen) = (info, needs, kind, reason, quietly, least, deadline, chosen)
         }
         /// Only for Touch ID on this Mac: pairing a phone.
         var here = false
@@ -273,9 +275,9 @@ public final class Broker {
 
     /// The keys of `needs`, once a person has allowed it. `what` names what is used, for the prompt, and
     /// `action` what for; without them `purpose` says it all. `saying` is the whole prompt where it has words
-    /// of its own, and `onlyHere` keeps phones from answering.
+    /// of its own, and `onlyHere` keeps phones from answering. So does `terms`, with those whose app says less.
     func authorize(_ needs: [Space], for caller: Caller, purpose: String, as kind: Kind = .once, what: String? = nil, to action: String? = nil,
-                   quietly: Bool = false, saying: String? = nil, onlyHere: Bool = false, guest: Guest? = nil) throws -> [String: SymmetricKey] {
+                   quietly: Bool = false, saying: String? = nil, onlyHere: Bool = false, terms: Int = 0, guest: Guest? = nil) throws -> [String: SymmetricKey] {
         lock.lock()
         defer { lock.unlock() }
         guard !isErased else { throw Self.erased }
@@ -294,7 +296,7 @@ public final class Broker {
         case .change, .once, .guest(_, asks: true): info.once = true
         case .permit: (info.once, info.effect) = (true, "permission")
         }
-        let mine = Waiting(info: info, needs: needs, kind: kind, reason: saying ?? Self.reason(info, kind, what, action ?? purpose), quietly: quietly,
+        let mine = Waiting(info: info, needs: needs, kind: kind, reason: saying ?? Self.reason(info, kind, what, action ?? purpose), quietly: quietly, least: terms,
                            deadline: uptime() + hold, chosen: options.prompts && (kind.isDirect || onlyHere || !isWatched))
         (mine.here, mine.guest, mine.listed) = (onlyHere, guest, guest == nil)
         waiting.append(mine)
@@ -302,7 +304,7 @@ public final class Broker {
         while !mine.settled {
             let left = mine.deadline - uptime()
             if left <= 0 {
-                mine.failure = WardError("Nobody answered in \(Int(hold)) seconds." + (mine.stuck.map { " This Mac could not ask: \($0.why)" } ?? ""), .timedOut)
+                mine.failure = WardError("Nobody answered in \(Int(hold)) seconds." + (mine.stuck.map { " This Mac could not ask: \($0.why)" } ?? "") + (mine.least > 1 ? hint(mine) : ""), .timedOut)
                 break
             }
             if let guest { if guest.isGone() { mine.failure = WardError("What asked is gone."); break } }
@@ -422,7 +424,7 @@ public final class Broker {
     }
     /// What would have a phone answer instead, where one is paired that cannot be shown this.
     private func hint(_ w: Waiting) -> String {
-        guard case .permit = w.kind, ring.present.contains(where: { $0.kind == .phone && terms(of: $0.id) < 1 }) else { return "" }
+        guard ring.present.contains(where: { $0.kind == .phone && terms(of: $0.id) < w.least }) else { return "" }
         return " A phone can answer this if its app supports it. If you have just updated the app, open it once."
     }
 
@@ -684,10 +686,9 @@ public final class Broker {
     /// What a phone is shown of a request, by what its app says it knows (`Phone.Ask.terms`). Nil is nothing:
     /// then it is not told of it either, and cannot answer it. With `lock` held.
     private func shown(_ w: Waiting, terms: Int) -> Pending? {
-        guard !w.here, w.listed else { return nil }
+        guard !w.here, w.listed, terms >= w.least else { return nil }
         var p = w.info
         switch w.kind {
-        case .permit where terms < 1: return nil
         // One that could only say that this unlocks the space has it for one read.
         case .guest where terms < 1: (p.once, p.effect) = (true, nil)
         default: break
@@ -962,16 +963,18 @@ public final class Broker {
     // MARK: variables
 
     /// A set's variables for a command, the caller's space over the global one.
-    /// With `one`, only that variable, from the space whose value counts. Whether it is there is seen
-    /// before anyone is asked. `purpose` is what they are for, as in `run "make"`.
-    func variables(set name: String, in only: String?, for caller: Caller, purpose: String, once: Bool = false, one: String? = nil) throws -> [String: String] {
+    /// With `names`, only those variables, each from the space whose value counts. Whether they are all there
+    /// is seen before anyone is asked. `purpose` is what they are for, as in `run "make"`.
+    func variables(set name: String, in only: String?, for caller: Caller, purpose: String, once: Bool = false, names asked: [String]? = nil) throws -> [String: String] {
+        let wanted = asked?.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        guard wanted?.isEmpty != true else { throw WardError("Say which variables.") } // Not the whole set.
         let mine = reach(of: caller), from = try only.map { try known($0) } ?? mine
         let before = lock.withLock { ring }
         /// What of the set is in a space, by name.
-        func names(_ s: Space, _ ring: Keyring) -> [String] { ring.variables(in: name, space: s.id).filter { one == nil || $0 == one } }
+        func names(_ s: Space, _ ring: Keyring) -> [String] { ring.variables(in: name, space: s.id).filter { wanted?.contains($0) ?? true } }
         func spaces(_ found: [(Space, Item)]) -> [Space] { found.map(\.0).reduce(into: []) { all, s in if !all.contains(where: { $0.id == s.id }) { all.append(s) } } }
-        let places = spaces(sets(name, with: one, in: from, of: before))
-        guard !places.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
+        let places = spaces(sets(name, with: wanted, in: from, of: before)), gone = wanted?.first { sets(name, with: [$0], in: from, of: before).isEmpty }
+        guard gone == nil, !places.isEmpty else { throw missing(gone, of: wanted, set: name, in: only, from, for: caller) }
         // Another space's variables are only given out one time, with the person told whose they are.
         let foreign = from.contains { s in !mine.contains { $0.id == s.id } }
         let things = places.flatMap { s in names(s, before).map { Thing.variable(space: s.id, set: name, name: $0) } }
@@ -980,17 +983,33 @@ public final class Broker {
         let asks = needs.contains { s in before.asks(set: name, space: s.id) || names(s, before).contains { before.asks($0, in: name, space: s.id) } }
         let paths = needs.reversed().map { "\($0.name)/\(name)" }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         let different = Set(needs.flatMap { names($0, before) })
-        let what = different.isEmpty ? "the variables" : different.count == 1 ? plain(different.first!, max: 60) : "\(different.count) variables"
-        let always = once || foreign || asks || things.isEmpty
-        let given = try authorize(needs, for: caller, purpose: "use \(paths.joined(separator: " and ")) to \(purpose)",
-                                  as: always ? .once : .use(things), what: "\(what) of \(paths.joined(separator: " and "))", to: purpose)
+        let always = once || foreign || asks || things.isEmpty, kind: Kind = always ? .once : .use(things)
+        let given: [String: SymmetricKey], used: String
+        if let wanted, wanted.count > 1 {
+            // All of them by name, with where they are.
+            let lists = paths.map { path in (path, wanted.filter { n in needs.contains { "\($0.name)/\(name)" == path && names($0, before).contains(n) } }.joined(separator: ", ")) }
+            let all = Set(lists.map(\.1)).count == 1 ? "\(lists[0].1) of \(paths.joined(separator: " and "))" : lists.map { "\($1) of \($0)" }.joined(separator: " and ")
+            // Seen for the longest prompt there can be, so that whether they fit never depends on who asks, on
+            // how, or on what is open.
+            func text(_ time: String?, _ who: String) -> String? { Self.reason(using: all, for: time, by: who, to: purpose) }
+            guard text("59 minutes", "") != nil, let text = text(always ? nil : Self.duration(min(options.unlock, Self.longest)), caller.who) else {
+                throw WardError("Those names are too long to show in one prompt, with where they are: \(paths.joined(separator: " and ")). Ask for fewer at a time, or for the whole set.")
+            }
+            used = all
+            given = try authorize(needs, for: caller, purpose: "use \(all) to \(purpose)", as: kind, saying: text, terms: 2)
+        } else {
+            let what = different.isEmpty ? "the variables" : different.count == 1 ? plain(different.first!, max: 60) : "\(different.count) variables"
+            used = paths.joined(separator: ", ")
+            given = try authorize(needs, for: caller, purpose: "use \(paths.joined(separator: " and ")) to \(purpose)",
+                                  as: kind, what: "\(what) of \(paths.joined(separator: " and "))", to: purpose)
+        }
 
         // Looked up again with other Macs' changes, which can have moved it all to another space of the
         // same name. So what the person was shown is told by names.
         struct Shown: Hashable { let space: String, name: String }
         let shown = Set(places.flatMap { s in names(s, before).map { Shown(space: s.name, name: $0) } })
         let (now, keys) = try tidy(given)
-        let found = sets(name, with: one, in: Self.names(from).flatMap(now.usable), of: now)
+        let found = sets(name, with: wanted, in: Self.names(from).flatMap(now.usable), of: now)
         var out: [String: String] = [:]
         for s in spaces(found) {
             let has = names(s, now)
@@ -1002,9 +1021,10 @@ public final class Broker {
             let values = try opening(things) { try decode(Crypto.open(item, space: s, key: key)) }
             out.merge(values.filter { item.sets(of: $0.key).contains(name) }) { $1 }
         }
-        if let one { out = out.filter { $0.key == one } }
-        guard !out.isEmpty || shown.isEmpty else { throw missing(one, set: name, in: only, from, for: caller) }
-        note("read", caller, "\(paths.joined(separator: ", ")): \(plain(purpose))")
+        if let wanted { out = out.filter { wanted.contains($0.key) } }
+        let lost = wanted?.first { out[$0] == nil }
+        guard lost == nil, !out.isEmpty || shown.isEmpty else { throw missing(lost, of: wanted, set: name, in: only, from, for: caller) }
+        note("read", caller, "\(used): \(plain(purpose))")
         return out
     }
 
@@ -1047,21 +1067,22 @@ public final class Broker {
         }
     }
 
-    /// What has the values of the set of that name in `from`, the one that counts most last; with `one`,
-    /// what has that. A change from another Mac not combined yet counts too: until it is, that one may be
+    /// What has the values of the set of that name in `from`, the one that counts most last; with
+    /// `names`, what has any of those. A change from another Mac not combined yet counts too: until it is, that one may be
     /// the last word.
-    private func sets(_ name: String, with one: String?, in from: [Space], of ring: Keyring) -> [(Space, Item)] {
+    private func sets(_ name: String, with names: [String]?, in from: [Space], of ring: Keyring) -> [(Space, Item)] {
         from.reversed().flatMap { s in
             ring.items.filter { i in
                 guard i.kind == .env, i.space == s.id else { return false }
                 let all = [i] + (ring.sync?.others.map(\.item).filter { $0.id == i.id } ?? [])
-                if i.name == name, one == nil { return true }
-                return all.contains { v in v.variables.contains { (one == nil || $0 == one) && v.sets(of: $0).contains(name) } }
+                if i.name == name, names == nil { return true }
+                return all.contains { v in v.variables.contains { (names?.contains($0) ?? true) && v.sets(of: $0).contains(name) } }
             }.sorted { ($0.name == name ? 1 : 0, $0.id) < ($1.name == name ? 1 : 0, $1.id) }.map { (s, $0) }
         }
     }
 
-    private func missing(_ one: String?, set name: String, in only: String?, _ from: [Space], for caller: Caller) -> WardError {
+    /// `one` isn't there, which was asked for as one of `wanted`.
+    private func missing(_ one: String?, of wanted: [String]?, set name: String, in only: String?, _ from: [Space], for caller: Caller) -> WardError {
         // A space this Mac cannot open yet may have it: that is not the same as there being none.
         let shut = lock.withLock { () -> String? in
             let names = only.map { [$0] } ?? caller.candidates + [Space.global]
@@ -1074,7 +1095,19 @@ public final class Broker {
         let places = Self.names(from).joined(separator: " or ")
         guard let one else { return WardError("There are no variables named \(plain(name, max: 60)) in \(places).", .notFound) }
         let sets = items.filter { i in from.contains { $0.id == i.item.space } && i.item.kind == .env && i.item.variables.contains(one) }.map(\.item.name).sorted()
-        let hint = sets.first.map { $0 == "default" ? " It is in no set." : " It is in the set \($0): add --set \($0)" } ?? ""
+        var hint = sets.first.map { $0 == "default" ? " It is in no set." : " It is in the set \($0): add --set \($0)" } ?? ""
+        if let wanted, wanted.count > 1, let has = sets.first { // Adding that one's set could leave others out.
+            let now = lock.withLock { ring }
+            let all = Set(now.items.filter { $0.kind == .env }.flatMap { i in i.variables.flatMap(i.sets) }).sorted().filter { set in
+                wanted.allSatisfy { n in from.contains { now.variables(in: set, space: $0.id).contains(n) } }
+            }
+            if all.contains("default") { hint = " They are in no set: leave out --set." }
+            else if let set = all.first { hint = " They are in the set \(set): add --set \(set)" }
+            else {
+                hint = (has == "default" ? " It is in no set." : " It is in the set \(has).")
+                    + " What is asked for together has to be in one set: ward update \(wanted.map { plain($0, max: 60) }.joined(separator: " ")) --set NAME"
+            }
+        }
         return WardError("There is no variable \(plain(one, max: 60)) in \(places)\(name == "default" ? "" : ", set \(plain(name, max: 60))").\(hint)", .notFound)
     }
 
@@ -1084,6 +1117,16 @@ public final class Broker {
 
     /// A sheet of Touch ID's was read in full at this length.
     private static let longestReason = 160
+
+    /// What the person is asked for several variables by name: for so long, or just this once when nil. Only who
+    /// asks is ever cut. Nil if that would get no room: a name that is not shown must not be allowed. Counted in
+    /// Unicode scalars, as one character can have any number of marks.
+    static func reason(using what: String, for time: String?, by who: String, to action: String) -> String? {
+        let start = time.map { "open \(what) to your programs for \($0), for " } ?? "use \(what) just this once, for ", end = " to \(action)"
+        let room = longestReason - start.unicodeScalars.count - end.unicodeScalars.count, name = plain(who).unicodeScalars
+        guard room >= 10 else { return nil }
+        return start + (name.count > room ? String(String.UnicodeScalarView(name.prefix(room - 1))) + "…" : String(name)) + end
+    }
 
     /// What the person is asked for a VM's read: for so long, or just this once when nil. What opens comes
     /// first, and the name of the program at the other end, which the asking side can choose, last. That is
@@ -1119,7 +1162,7 @@ public final class Broker {
             let value = try opening([thing]) { () throws -> String in
                 guard Crypto.isGenuine(p, vm: vm, in: here, keys) == true else { throw WardError("What allows it was changed outside Ward, or its key is gone. Allow it again.") }
                 var out: [String: String] = [:]
-                for (s, item) in sets(p.set, with: p.name, in: [here], of: now) {
+                for (s, item) in sets(p.set, with: [p.name], in: [here], of: now) {
                     out.merge(try decode(Crypto.open(item, space: s, key: key)).filter { $0.key == p.name && item.sets(of: $0.key).contains(p.set) }) { $1 }
                 }
                 guard let value = out[p.name] else { throw Self.changedSince }
@@ -1177,7 +1220,7 @@ public final class Broker {
         guard let text = [40, 20].lazy.map({ "\(purpose) (asked by \(plain(caller.who, max: $0)))" }).first(where: { $0.count <= Self.longestReason }) else {
             throw WardError("That is too long to show in one prompt. \(fewer)")
         }
-        let keys = try authorize([space], for: caller, purpose: purpose, as: .permit(vm: vm), saying: text)
+        let keys = try authorize([space], for: caller, purpose: purpose, as: .permit(vm: vm), saying: text, terms: 1)
         onPermit()
         let now = lock.withLock { ring }
         guard let key = keys[space.id], let here = now.space(id: space.id), here.check == nil || Crypto.isKey(key, of: here),

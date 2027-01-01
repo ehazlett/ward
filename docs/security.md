@@ -6,9 +6,12 @@
   Enclave through Touch ID, your recovery code, and any paired phones.
 - Values are encrypted with the space's key (AES-GCM). Names, public keys and settings are readable, but
   changing them makes the value fail to decrypt.
-- Approving a request opens only what the prompt names: one SSH key, one variable of a set, or the variables a set has
-  at that moment. It lasts an hour, including time asleep, and using it doesn't make it longer. Change the time with
-  `ward serve --unlock`. Everything else in the space still asks.
+- Approving a request opens only what the prompt names: one SSH key, one variable of a set, several that it
+  lists by name, or the variables a set has at that moment. It lasts an hour, including time asleep, and using it
+  doesn't make it longer. Change the time with `ward serve --unlock`. Everything else in the space still asks.
+- A prompt for several variables by name has every name, space and set in full. Only the name of the program that asks is
+  cut. If that doesn't fit, Ward refuses the request and asks nobody. Phones get such a request only if their app says that
+  it shows all of it. Ward takes the app's word for that.
 - Approving a change, such as `ward set` or `ward rm`, allows that one change and leaves nothing open. Nor does an
   approval to use something allow changing it.
 - Only `ward unlock`, or unlocking from a phone, opens whole spaces.

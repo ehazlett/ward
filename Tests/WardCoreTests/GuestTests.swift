@@ -111,7 +111,7 @@ final class GuestTests: XCTestCase {
         for _ in 0..<400 where b.pending.count <= before && result == nil { usleep(10_000) }
         return { guard done.wait(timeout: .now() + 15) == .success else { throw WardError("It still waits.") }; return try result!.get() }
     }
-    func own(_ b: Broker, _ name: String) throws { _ = try b.variables(set: "default", in: nil, for: outside, purpose: "x", one: name) }
+    func own(_ b: Broker, _ name: String) throws { _ = try b.variables(set: "default", in: nil, for: outside, purpose: "x", names: [name]) }
     func events(_ b: Broker, _ event: String) -> [Broker.Entry] { b.log(last: 1000).filter { $0.event == event } }
 
     // MARK: reading
@@ -303,7 +303,7 @@ final class GuestTests: XCTestCase {
         func state() throws -> [Data] { try [home.keyring, home.guests].map { try Data(contentsOf: $0) } }
         let before = try state()
         var tries: [Data] = []
-        for v in ["status", "pending", "watch", "unlock", "lock", "approve", "deny", "list", "addKey", "setVariables", "variables", "show", "update", "move", "rename", "remove", "log", "sync",
+        for v in ["status", "pending", "watch", "unlock", "lock", "approve", "deny", "list", "addKey", "setVariables", "variables", "show", "showNamed", "update", "move", "rename", "remove", "log", "sync",
                   "startSync", "removeMac", "phone", "unpair", "testPush", "guests", "allowGuest", "revokeGuest"] {
             var q = Request(try XCTUnwrap(Request.Verb(rawValue: v)))
             (q.name, q.names, q.vm, q.values, q.keep) = ("A", ["A"], "dev", ["A": "x"], true)

@@ -80,6 +80,21 @@ ok "none of those asked" "$(asked)" "$before"
 ok "get with an unlock adds nothing" "$("$W" get PLAIN --use-unlock --global | xxd -p)" "$(printf 'a b' | xxd -p)"
 "$W" get PLAIN --use-unlock >/dev/null; ok "and asks once" "$(( $(asked) - before ))" 1
 "$W" get TOKEN --use-unlock >/dev/null; ok "another asks for itself" "$(( $(asked) - before ))" 2
+"$W" lock >/dev/null; before=$(asked)
+ok "several at once, in the order asked for" "$("$W" get TOKEN PLAIN TOKEN --use-unlock --global | tr '\n' '|')" "TOKEN=hunter2|PLAIN=a b|"
+ok "with one prompt that names them" "$(( $(asked) - before ))$(tail -1 "$T/prompts")" "1PROMPT open TOKEN, PLAIN of global/default to your programs for 1 hour, for "
+ok "then each by itself asks nobody" "$("$W" get PLAIN --use-unlock --global)$("$W" get PLAIN TOKEN --use-unlock --global --json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin).items()))')$(( $(asked) - before ))" "a b[('PLAIN', 'a b'), ('TOKEN', 'hunter2')]1"
+ok "the log names them" "$("$W" log 20)" "TOKEN, PLAIN of global/default: SHOW them"
+ok "without an unlock it is for once" "$("$W" get TOKEN PLAIN --global | wc -l | tr -d ' ')$(tail -1 "$T/prompts")" "2PROMPT use TOKEN, PLAIN of global/default just this once, for "
+before=$(asked); ok "one that isn't there fails them all" "$("$W" get TOKEN NOPE --global 2>/dev/null || echo "exit $?")$(( $(asked) - before ))" "exit 30"
+A=A$(printf '%080d' 0); printf '1\n2\n' | "$W" set "$A" LAST --set long --global >/dev/null; before=$(asked)
+ok "nor are names that don't fit asked for" "$("$W" get "$A" LAST --set long --global 2>&1 || echo "exit $?")$(( $(asked) - before ))" "or for the whole set.
+exit 10"
+printf 'LINES="a\\nTOKEN=x"\nREST=1\n' >"$T/lines.env"; "$W" set --file "$T/lines.env" --set lines --global >/dev/null
+ok "a line break needs --json" "$("$W" get REST LINES --set lines --global 2>&1 || echo "exit $?")" "ward: The value of LINES has a line break. Add --json to get them all.
+exit 1"
+ok "which has it whole" "$("$W" get REST LINES --set lines --global --json | python3 -c 'import json,sys; print(json.load(sys.stdin))')" "{'LINES': 'a\\nTOKEN=x', 'REST': '1'}"
+"$W" rm --set long --global >/dev/null; "$W" rm --set lines --global >/dev/null
 # As swamp runs it: under a program of that name, which no agent started. Its parent is gone by then.
 named() { "$W" lock >/dev/null; rm -f "$T/named"; ( (exec -a "$1" bash -c 'sleep 0.5; "$0" get TOKEN --use-unlock --global --as "Nightly build" >/dev/null; echo "$?" > "$1"' "$W" "$T/named") & ); for _ in $(seq 100); do [ -s "$T/named" ] && break; sleep 0.1; done; tail -1 "$T/prompts"; "$W" log 3; }
 ok "an automation says what it is for" "$(named swamp)" "Nightly build"
@@ -216,6 +231,7 @@ ok "ls does not mark it" "$("$W" ls | grep -c approved || true)" 0
 ok "guest ls" "$("$W" guest ls | grep TOKEN)" "approved, "
 ok "guest ls --json" "$("$W" guest ls --json | python3 -c 'import json,sys; print([(p["name"], p["state"]) for p in json.load(sys.stdin)["guests"][0]["permissions"]])')" "[('PLAIN', 'not checked'), ('TOKEN', 'ok')]"
 before=$(asked); ok "what is not allowed looks the same" "$(code vm get KEY)$(code vm get NOPE)$(( $(asked) - before ))" "exit 3exit 30"
+ok "a VM asks for one at a time" "$(code vm get TOKEN PLAIN)$(( $(asked) - before ))" "exit 20"
 ok "the socket knows no command" "$(printf '{"verb":"status"}\n' | nc -U "$WARD_HOME/guest/dev.sock")" '{"error":"bad request"}'
 "$W" guest allow dev TOKEN --global --always >/dev/null; before=$(asked)
 ok "always asks each time" "$(vm get TOKEN)$(vm get TOKEN)$(( $(asked) - before ))" "hunter2hunter22"
