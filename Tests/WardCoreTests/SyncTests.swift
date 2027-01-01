@@ -404,6 +404,43 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(b.broker.syncs); XCTAssertEqual(try b.get(), ["A": "1", "B": "1"])
     }
 
+    /// The same with more than one waiting: neither the one that gets the yes nor another goes on.
+    func testVariablesThatChangeWhileSeveralAskAreNotGiven() throws {
+        let (a, b) = try two()
+        let phone = WardTests.FakePhone(); try phone.pair(b.broker); try b.openAll(); a.sync()
+        func always(_ on: Bool) throws { _ = try a.broker.setAlways(on, name: "default", kind: .env, space: "global", for: a.who); _ = a.broker.whenSynced() }
+        func remove(_ n: String) throws { try a.broker.removeVariable(n, set: "default", space: "global", for: a.who); _ = a.broker.whenSynced() }
+        let changes: [(String, grows: Bool, () throws -> Void, () throws -> Void)] = [
+            ("added", true, { try a.set(["N": "1"]) }, { try remove("N") }),
+            ("always", false, { try always(true) }, { try always(false) }),
+            ("removed", false, { try remove("A") }, { try a.set(["A": "1"]) }),
+        ]
+        for (name, grows, change, undo) in changes {
+            for undone in grows ? [false] : [false, true] {
+                for way in ["here", "phone", "unlock"] {
+                    let why = "\(name), undone: \(undone), \(way)", gate = DispatchSemaphore(value: 0)
+                    b.lock(); b.sync()
+                    b.approver.answer = { gate.wait() }
+                    let one = waiting(b) { _ = try self.read(b) }, two = waiting(b) { _ = try self.read(b) }, id = b.broker.pending[0].id
+                    let offer = try phone.ask(b.broker, .offer) { $0.request = way == "phone" ? id : nil }.offer!, sealed = try phone.seal(offer)
+                    try change(); b.sync()
+                    if undone { try undo(); b.sync() }
+                    if way != "here" {
+                        let yes = { _ = try phone.ask(b.broker, .release) { $0.offer = offer.id; $0.sealed = sealed } }
+                        if way == "phone", !grows { XCTAssertThrowsError(try yes(), why) } else { try yes() }
+                    }
+                    b.approver.answer = {}
+                    for _ in 0..<2 { gate.signal() }
+                    isMeanwhile(try one(), why); isMeanwhile(try two(), why)
+                    if !grows { XCTAssertEqual(b.broker.holds, [], why) }
+                    if !undone { try undo(); b.sync() }
+                    b.lock()
+                    try asks(b, 1) { for _ in 0..<2 { XCTAssertEqual(try read(b), ["A": "1", "B": "1"], why) } }
+                }
+            }
+        }
+    }
+
     func testAnApprovalSeesThatARemovalIsFalse() throws {
         for late in [false, true] {
             cloud.all = [:]

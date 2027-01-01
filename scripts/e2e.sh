@@ -162,6 +162,16 @@ stop
 export WARD_TEST_ANSWER=locked; serve; unset WARD_TEST_ANSWER
 ok "a locked Mac without a phone gives up at once" "$(code "$W" get TOKEN --use-unlock --global)" "exit 6"; stop
 ok "not running has its code" "$(code "$W" get TOKEN --global)$(code "$W" ls TOKEN)$(code "$W" ls)" "exit 7exit 7exit 7"
+serve --unlock 2s; "$W" get TOKEN --use-unlock --global >/dev/null; before=$(asked)
+ok "an approval lasts as long as an unlock" "$("$W" status)" "Approved  global/default: TOKEN, "
+sleep 2.2; ok "and then ends" "$("$W" status | grep -c Approved || true)$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "0hunter21"; stop
+serve; before=$(asked); ok "none outlasts a restart" "$("$W" status | grep -c Approved || true)$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "0hunter21"; stop
+serve --no-prompt
+(code "$W" run -- sh -c 'echo "never run"' >"$T/denied") & pids+=($!); DENIED=$!
+for _ in $(seq 50); do [ -n "$("$W" pending)" ] && break; sleep 0.1; done
+ok "pending names the set before the command" "$("$W" pending)" ": use global/default to run \"sh -c echo 'never run'\""
+ok "watch says what a yes does" "$("$W" watch | python3 -c 'import json,sys; p=json.load(sys.stdin)["pending"][0]; print(p["effect"], p["once"], p["seconds"], p["spaces"])')" "hold False 3600 ['global']"
+"$W" deny "$("$W" pending | head -1 | cut -d' ' -f1)" >/dev/null; wait $DENIED; ok "a denied run does not start" "$(cat "$T/denied")$("$W" pending)" "exit 1"; stop
 serve --no-prompt --hold 1s; ok "nobody answering has its code" "$(code "$W" get TOKEN --use-unlock --global)" "exit 5"; stop
 
 echo '{' >"$WARD_HOME/keyring.json"

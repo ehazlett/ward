@@ -332,6 +332,10 @@ final class HoldTests: XCTestCase {
         try set(b, ["A": "1"]); XCTAssertTrue(b.isIdle)
         _ = try get(b, "A"); XCTAssertFalse(b.isIdle)
         b.lockNow(nil, for: outside); XCTAssertTrue(b.isIdle)
+        approver.answer = { throw Refusal() }
+        let quiet = try broker(prompts: false), w = waiting(quiet) { _ = try self.get(quiet, "A") }
+        XCTAssertFalse(quiet.isIdle, "somebody waits")
+        try quiet.deny(quiet.pending[0].id); XCTAssertThrowsError(try w()); XCTAssertTrue(quiet.isIdle)
     }
 
     // MARK: what the person is told
@@ -536,6 +540,117 @@ final class HoldTests: XCTestCase {
         // One from a later Ward is still read.
         let later = #"{"caller":{"candidates":[],"command":"x","pid":7},"effect":"other","id":"1","once":false,"purpose":"x","seconds":1,"since":1,"spaces":[],"terms":2}"#
         XCTAssertEqual(try JSONDecoder.stable.decode(Pending.self, from: Data(later.utf8)).effect, "other")
+    }
+
+    /// A yes there opens what one here does, for as long, whatever time the app names.
+    func testAPhonesYesOpensNoMoreThanOneHere() throws {
+        let setup = try broker(), key = try add(setup, "k"), phone = FakePhone()
+        try set(setup, ["A": "1", "B": "2"]); try phone.pair(setup)
+        let b = try broker(prompts: false)
+        let works: [(String, () throws -> Void, opens: [String])] = [
+            ("a key", { try self.sign(b, key) }, ["global/k"]), ("a variable", { _ = try self.get(b, "A") }, ["global/default/A"]),
+            ("a set", { _ = try self.run(b) }, ["global/default/A", "global/default/B"]), ("once", { _ = try self.get(b, "A", once: true) }, []),
+            ("a change", { try self.set(b, ["A": "3"]) }, []), ("a new space", { try self.set(b, ["A": "3"], "new") }, []),
+            ("a removal", { try b.removeVariable("B", set: "default", space: "global", for: self.outside) }, []),
+        ]
+        for (name, work, opens) in works {
+            let w = waiting(b, work)
+            try phone.unlock(b, request: b.pending[0].id, seconds: 60); try w()
+            XCTAssertEqual(what(b), opens, name); XCTAssertEqual(b.unlocked, [:], name)
+            for h in b.holds { XCTAssertEqual(h.seconds, 3600, accuracy: 5, name) }
+            // Ended from there, it asks again.
+            _ = try phone.ask(b, .lock); XCTAssertEqual(what(b), [], name)
+        }
+        let again = waiting(b) { try self.sign(b, key) }
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try again())
+    }
+
+    func testARefusalStaysWithItsSpaces() throws {
+        let setup = try broker(), here = try add(setup, "here"), there = try add(setup, "there", "strata")
+        try set(setup, ["A": "1"]); try set(setup, ["A": "s"], "strata")
+        var b = try broker(prompts: false)
+        let global = waiting(b) { _ = try b.unlock(nil, seconds: nil, for: self.outside) }, both = waiting(b) { _ = try b.unlock(nil, seconds: nil, for: self.strata) }
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try global())
+        XCTAssertEqual(b.pending.map(\.spaces), [["strata", "global"]])
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try both())
+        // What is only partly refused goes on waiting, and what is all refused does not.
+        let part = waiting(b) { _ = try self.get(b, "A") }, all = waiting(b) { _ = try self.get(b, "A", for: self.strata) }
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try part()); XCTAssertEqual(b.pending.count, 1)
+        let within = waiting(b) { _ = try self.get(b, "A") }
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try all()); XCTAssertThrowsError(try within())
+        XCTAssertEqual(b.pending, [])
+        // The next key of another space is still asked for.
+        b = try broker(prompts: false)
+        let no = waiting(b) { try self.sign(b, there, self.strata) }
+        try b.deny(b.pending[0].id); XCTAssertThrowsError(try no())
+        XCTAssertThrowsError(try sign(b, there, strata)) { XCTAssertEqual(($0 as? WardError)?.kind, .denied) }
+        let next = waiting(b) { try self.sign(b, here, self.strata) }
+        XCTAssertEqual(b.pending.count, 1)
+        try b.approve(b.pending[0].id); try next()
+    }
+
+    func testAnApprovalWhoseTimeIsOverWakesAWatch() throws {
+        let b = try broker(unlock: 1.5), key = try add(b, "k")
+        try sign(b, key)
+        let at = b.watch(since: nil, seconds: 0, for: 0, isPhone: true)
+        XCTAssertEqual(at.holds?.count, 1)
+        let start = Date(), now = b.watch(since: at.version, seconds: 10, for: 0, isPhone: true)
+        XCTAssertEqual(now.holds, []); XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    func testWhatHerdrAndScriptsReadKeepsItsFields() throws {
+        func fields(_ v: some Encodable) throws -> [String: Any] { try JSONSerialization.jsonObject(with: JSONEncoder.stable.encode(v)) as! [String: Any] }
+        let b = try broker(), key = try add(b, "k")
+        try sign(b, key)
+        let status = try fields(Control.answer(Request(.status), b, strata).status!)
+        XCTAssertEqual(Set(status.keys), ["space", "spaces", "unlocked", "devices", "copies", "agentSocket", "holds"])
+        XCTAssertEqual((status["unlocked"] as? [String: Double])?.count, 0)
+        let watched = try fields(Control.answer(Request(.watch), b, outside).watched!)
+        XCTAssertEqual(Set(watched.keys), ["version", "pending", "unlocked", "spaces", "holds"])
+        // From a Ward before this, which has no approvals to tell of.
+        for (k, v) in [("holds", status), ("holds", watched)] as [(String, [String: Any])] {
+            var old = v; old[k] = nil
+            let data = try JSONSerialization.data(withJSONObject: old)
+            if v["version"] == nil { XCTAssertNil(try JSONDecoder.stable.decode(Reply.Status.self, from: data).holds) }
+            else { XCTAssertNil(try JSONDecoder.stable.decode(Reply.Watched.self, from: data).holds) }
+        }
+    }
+
+    /// Uses, changes and locks from many programs at a time: all get an answer, and none more than it may.
+    func testManyAtOnce() throws {
+        let b = try broker(hold: 30), key = try add(b, "k")
+        try set(b, ["A": "1", "B": "2"]); try set(b, ["P": "p"], set: "prod")
+        let lock = NSLock(), group = DispatchGroup()
+        var wrong: [String] = []
+        func check(_ name: String, _ body: @escaping () throws -> Bool) {
+            Thread.detachNewThread {
+                for _ in 0..<15 {
+                    var said: String?
+                    do { if try !body() { said = "\(name): a wrong value" } } catch { if error as? WardError != Broker.changedSince { said = "\(name): \(error)" } }
+                    if !b.unlocked.isEmpty { said = "\(name): a space is unlocked" }
+                    if let said { lock.withLock { wrong.append(said) } }
+                }
+                group.leave()
+            }
+        }
+        for _ in 0..<2 { for _ in 0..<5 { group.enter() }
+            check("sign") { try self.sign(b, key); return true }
+            check("one") { try self.get(b, "B") == ["B": "2"] }
+            check("set") { try self.run(b).filter { $0.key != "A" } == ["B": "2"] }
+            check("change") { try self.set(b, ["A": "1"]); return true }
+            check("lock") { usleep(3000); b.lockNow(nil, for: self.outside); return true }
+        }
+        group.enter()
+        check("always") {
+            _ = try b.setAlways(true, name: "k", kind: .ssh, space: "global", for: self.outside)
+            let still = b.holds.contains { $0.what == "global/k" }
+            _ = try b.setAlways(false, name: "k", kind: .ssh, space: "global", for: self.outside)
+            return !still
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 90), .success)
+        XCTAssertEqual(wrong, [])
+        XCTAssertEqual(b.pending, [])
+        b.lockNow(nil, for: outside); XCTAssertTrue(b.isIdle)
     }
 }
 
