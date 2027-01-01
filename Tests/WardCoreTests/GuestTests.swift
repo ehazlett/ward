@@ -429,6 +429,40 @@ final class GuestTests: XCTestCase {
         for (n, v, times) in [("A", "1", 1), ("B", "2", 2), ("C", "3", 1)] { try asks(times) { for _ in 0..<2 { XCTAssertEqual(try get(n), value(v), n) } } }
     }
 
+    /// It is whole or it is refused, as a name that is not shown must not be allowed.
+    func testAllowingWhatAsksInPartFitsOrIsRefused() throws {
+        let setup = try broker(), names = (5...60).map { String(repeating: "N", count: $0) }
+        try set(setup, Dictionary(uniqueKeysWithValues: (names + ["B"]).map { ($0, "1") }), set: "shared")
+        _ = try setup.shift(["B"], in: "shared", of: ["global"], .into("strict"), always: nil, for: outside)
+        _ = try setup.setAlways(true, name: "strict", kind: .env, space: "global", for: outside)
+        for (unlock, time) in [(3600, "1 hour"), (3540, "59 minutes")] as [(Double, String)] {
+            let b = try broker(unlock: unlock); reset(b)
+            var most = 0
+            for n in names.reversed() {
+                do { try allow(b, "dev", n, "B", in: "shared"); most = n.count; break }
+                catch { XCTAssertTrue("\(error)".contains("too long to show in one prompt"), "\(error)"); XCTAssertEqual(approver.reasons, []); XCTAssertEqual(b.guestList.map(\.name), []) }
+            }
+            XCTAssertEqual(approver.reasons, ["let VM dev read UNTIL REVOKED, each for \(time) per yes, from global/shared: \(String(repeating: "N", count: most)); asking each time: B (asked by zsh)"])
+            XCTAssertEqual(approver.reasons.first?.count, 160)
+            try b.revokeGuest("dev", nil, for: outside)
+        }
+    }
+
+    /// A phone is shown the same. And what was allowed with `--always` is not kept by allowing it again.
+    func testWhatAsksInPartOnAPhoneAndOnceMore() throws {
+        let setup = try broker(), phone = FakePhone()
+        try set(setup, ["A": "1", "B": "2"], set: "shared")
+        _ = try setup.shift(["B"], in: "shared", of: ["global"], .into("strict"), always: nil, for: outside)
+        _ = try setup.setAlways(true, name: "strict", kind: .env, space: "global", for: outside)
+        try allow(setup, "dev", "A", "B", in: "shared", always: true)
+        try phone.pair(setup); reset(setup)
+        let b = try broker(prompts: false), allowing = waiting(b) { try self.allow(b, "dev", "B", "A", in: "shared") }
+        let seen = try watch(b, phone, 1).pending[0]
+        XCTAssertEqual([seen.effect, seen.purpose], ["permission", "let VM dev read UNTIL REVOKED, each for 1 hour per yes, from global/shared: A; asking each time: B"])
+        try answer(b, phone, seen.id, 1); try allowing()
+        XCTAssertEqual(b.guestList[0].permissions.map { "\($0.name) \($0.always) \($0.asks)" }.sorted(), ["A false false", "B false true"])
+    }
+
     func testWhatCannotBeAllowedIsRefusedBeforeAsking() throws {
         let b = try broker(), long = (0..<3).map { "N\($0)" + String(repeating: "x", count: 25) }
         try set(b, ["A": "1", "B": "2"]); try set(b, ["D": "1"], set: "one"); try set(b, ["D": "2", "E": "3"], set: "two"); try set(b, ["S": "1"], "strata")
