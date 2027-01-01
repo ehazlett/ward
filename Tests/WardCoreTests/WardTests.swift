@@ -203,7 +203,7 @@ final class WardTests: XCTestCase {
         let b = try broker()
         try set(b, ["A": "global", "B": "global"], "global"); try set(b, ["B": "strata"], "strata")
         try b.restartAsking(self)
-        XCTAssertEqual(try show(b, "A", for: strata), ["A": "global"]); XCTAssertEqual(Array(b.unlocked.keys), ["global"])
+        XCTAssertEqual(try show(b, "A", for: strata), ["A": "global"]); XCTAssertEqual(b.holds.map(\.space), ["global"])
         XCTAssertEqual(try show(b, "B", for: strata), ["B": "strata"]); XCTAssertEqual(try show(b, nil, for: strata), ["A": "global", "B": "strata"])
     }
 
@@ -243,6 +243,7 @@ final class WardTests: XCTestCase {
     func testAnUnlockEnds() throws {
         let b = try broker(unlock: 1)
         try set(b, ["A": "1"], "global")
+        _ = try b.unlock(nil, seconds: nil, for: outside)
         let asked = approver.reasons.count
         _ = try b.variables(set: "default", in: nil, for: outside, purpose: "x")
         XCTAssertEqual(approver.reasons.count, asked)
@@ -265,6 +266,7 @@ final class WardTests: XCTestCase {
     func testAlwaysCanBeChangedAndAskingLessAsks() throws {
         let b = try broker(), key = try makeKey("ed25519")
         let item = try b.addKey(name: "k", wire: key.wire, space: "global", always: false, for: outside)
+        _ = try b.unlock(nil, seconds: nil, for: outside)
         func asks(_ body: () throws -> Void) rethrows -> Int { let n = approver.reasons.count; try body(); return approver.reasons.count - n }
         func sign() throws { _ = try b.sign(Data("x".utf8), with: item.publicKey!, flags: 0, for: outside) }
 
@@ -303,7 +305,7 @@ final class WardTests: XCTestCase {
         XCTAssertEqual(names(), ["k", "taken"])
         approver.answer = {}
 
-        XCTAssertFalse(b.unlocked.isEmpty)
+        _ = try b.unlock(nil, seconds: nil, for: outside)
         asked = approver.reasons.count
         try rename("k", "new")
         XCTAssertTrue(approver.reasons.last!.contains("RENAME the SSH key global/k to new"), approver.reasons.last!)
@@ -396,7 +398,7 @@ final class WardTests: XCTestCase {
         XCTAssertEqual(approver.reasons.count, asked + 1)
         let after = b.watch(since: seen.version, seconds: 0, for: 0)
         XCTAssertTrue(after.pending.isEmpty)
-        XCTAssertEqual(Array(after.unlocked.keys), ["global"])
+        XCTAssertEqual(after.holds?.map(\.what), ["global/default/A"])
     }
 
     func testAskingToUnlockGoesStraightToTouchID() throws {
@@ -557,6 +559,7 @@ final class WardTests: XCTestCase {
         let b = try broker()
         XCTAssertTrue(b.isIdle)
         try set(b, ["A": "1"], "global")
+        _ = try b.unlock(nil, seconds: nil, for: outside)
         XCTAssertFalse(b.isIdle)
         b.lockNow(nil, for: outside)
         XCTAssertTrue(b.isIdle)
@@ -652,6 +655,7 @@ final class WardTests: XCTestCase {
     func testTheStrictestSetOfAVariableDecides() throws {
         let b = try broker()
         try set(b, ["A": "1", "B": "2"], "global")
+        _ = try b.unlock(nil, seconds: nil, for: outside)
         try shift(b, ["A"], .into("strict"), always: true)
         XCTAssertTrue(approver.reasons.last!.contains("to ask EVERY time"))
         XCTAssertEqual(asks { _ = read(b); _ = read(b) }, 0)

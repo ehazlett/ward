@@ -291,7 +291,8 @@ enum Sync {
     struct Taken { var problems: [String] = [], joined: [String] = [], waiting: [String] = [] }
 
     /// Merges what other Macs published. A file that is missing changes nothing.
-    static func take(_ files: [String: Data], into ring: inout Keyring, keys: [String: SymmetricKey]) -> Taken {
+    /// `proving` is for one thing, to tell whether a removal of this Mac is genuine; `keys` when nil.
+    static func take(_ files: [String: Data], into ring: inout Keyring, keys: [String: SymmetricKey], proving: [String: SymmetricKey]? = nil) -> Taken {
         var out = Taken(), left = files.keys.sorted(), again = true
         var problems: [String] = []
         while again { // A Mac's file can be what lets another's be taken.
@@ -300,7 +301,7 @@ enum Sync {
             for name in left {
                 do {
                     var next = ring
-                    let (joined, waits) = try takeOne(files[name]!, name: name, into: &next, keys: keys)
+                    let (joined, waits) = try takeOne(files[name]!, name: name, into: &next, keys: keys, proving: proving ?? keys)
                     ring = next
                     if let waits { out.waiting.append(waits) }
                     left.removeAll { $0 == name }
@@ -314,7 +315,7 @@ enum Sync {
     }
 
     /// Returns the names of devices it brought, and what could not be done while locked.
-    private static func takeOne(_ data: Data, name: String, into ring: inout Keyring, keys: [String: SymmetricKey]) throws -> (joined: [String], waits: String?) {
+    private static func takeOne(_ data: Data, name: String, into ring: inout Keyring, keys: [String: SymmetricKey], proving: [String: SymmetricKey]) throws -> (joined: [String], waits: String?) {
         let (envelope, s) = try read(data, name: name)
         guard let global = ring.space(named: Space.global), s.keyring == global.id else { throw WardError("\(plain(name)) belongs to another keyring.") }
         guard ring.sync?.gone.contains(s.from) == false else { return ([], nil) }
@@ -330,9 +331,9 @@ enum Sync {
             let from = ring.devices.first { $0.id == s.from }
             try verify(envelope, by: from)
             let who = plain(from!.name, max: 60)
-            if mine.isGenuine(keys, in: ring) == false { throw WardError("\(who) says that this Mac was removed, but without proof. Nothing was done.") }
+            if mine.isGenuine(proving, in: ring) == false { throw WardError("\(who) says that this Mac was removed, but without proof. Nothing was done.") }
             ring.sync!.leaving = mine
-            return ([], "This Mac was removed from syncing on \(who). \(mine.keep ? "It keeps its keys, by itself." : "Its keys are erased when it is next unlocked.")")
+            return ([], "This Mac was removed from syncing on \(who). \(mine.keep ? "It keeps its keys, by itself." : "Its keys are erased the next time something is approved or unlocked here.")")
         }
         var joined: [String] = [], waits: String?
         let known = ring.devices.first { $0.id == s.from }?.signer != nil

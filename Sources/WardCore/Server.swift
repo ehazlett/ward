@@ -169,10 +169,13 @@ public struct Reply: Codable {
         /// What the person should know about syncing: files not used, and changes that gave way. Nil when
         /// this Mac does not sync.
         public var sync: [String]?
-        /// The version that starts once Ward is locked, when the app was replaced.
-        public var update: String? }
-    /// `unlocked` is the seconds each open space has left.
-    public struct Watched: Codable { public var version: Int; public var pending: [Pending]; public var unlocked: [String: Double]; public var spaces: [String] }
+        /// The version that starts once nothing is unlocked or approved, when the app was replaced.
+        public var update: String?
+        /// The approvals that last. Their spaces are not among `unlocked`.
+        public var holds: [Hold]? }
+    /// `unlocked` is the seconds each open space has left, and `holds` the approvals that last.
+    public struct Watched: Codable { public var version: Int; public var pending: [Pending]; public var unlocked: [String: Double]; public var spaces: [String]
+        public var holds: [Hold]? }
     /// `problems` is why the other Macs may not know yet.
     public struct Removed: Codable { public var mac: String; public var own: Bool; public var problems: [String] }
     public var removed: Removed?
@@ -230,7 +233,7 @@ enum Control {
         switch q.verb {
         case .status:
             r.status = .init(space: caller.space, spaces: broker.spaces.map(\.name), unlocked: broker.unlocked, devices: broker.devices.map(\.name),
-                             copies: broker.copies, agentSocket: broker.home.agentSocket, sync: broker.syncs ? broker.syncProblems + broker.clashes : nil, update: broker.update)
+                             copies: broker.copies, agentSocket: broker.home.agentSocket, sync: broker.syncs ? broker.syncProblems + broker.clashes : nil, update: broker.update, holds: broker.holds)
         case .pending: r.pending = broker.pending
         case .watch: r.watched = broker.watch(since: q.since, seconds: q.seconds ?? 0, for: caller.pid)
         case .unlock: r.spaces = try broker.unlock(q.space, seconds: q.seconds, for: caller)
@@ -240,7 +243,7 @@ enum Control {
         case .list: r.items = try broker.list(q.name, set: q.set, space: q.space).map { listed($0.item, $0.space) }
         case .addKey: r.items = [listed(try broker.addKey(name: name(), wire: q.data ?? Data(), space: place, always: q.always ?? false, for: caller), place)]
         case .setVariables: r.items = [listed(try broker.setVariables(q.values ?? [:], set: q.set ?? "default", space: place, always: q.always, for: caller), place)]
-        case .variables: r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "run \"\(plain(command(caller), max: 100))\"")
+        case .variables: r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "run \"\(quotable(command(caller), max: 100))\"")
         case .show:
             r.values = try broker.variables(set: q.set ?? "default", in: q.space, for: caller, purpose: "SHOW \(q.name.map { plain($0, max: 60) } ?? "the values")",
                                             once: q.useUnlock != true, one: q.name)

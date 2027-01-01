@@ -12,6 +12,8 @@ trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev
 fails=0
 ok() { if [[ "$2" == *"$3"* ]]; then echo "ok    $1"; else echo "FAIL  $1: got [$2], wanted [$3]"; fails=1; fi; }
 serve() { "$W" serve "$@" >"$T/out" 2>"$T/prompts" & pids+=($!); SERVER=$!; for _ in $(seq 100); do [ -S "$WARD_HOME/ward.sock" ] && "$W" status >/dev/null 2>&1 && return; sleep 0.1; done; cat "$T/out" "$T/prompts"; exit 1; }
+code() { local c=0; "$@" >/dev/null 2>&1 || c=$?; echo "exit $c"; }
+asked() { grep -c PROMPT "$T/prompts" || true; }
 stop() { kill "$SERVER"; wait "$SERVER" 2>/dev/null || true; }
 
 ok "version" "$("$W" version)$("$W" --version)" "ward built from sourceward built from source"
@@ -42,11 +44,23 @@ login() { ssh -F none -o UserKnownHostsFile="$T/known" -o GlobalKnownHostsFile=/
 "$W" lock >/dev/null
 cp "$T/k1.pub" "$T/authorized"; ok "ssh logs in from locked (Ed25519)" "$(login)" "logged-in-ok"
 ok "the prompt names ssh and the key" "$(tail -1 "$T/prompts")" 'sign in with "one" (ssh'
+ok "and first what it opens" "$(tail -1 "$T/prompts")" 'PROMPT open the SSH key "one" of global to your programs for 1 hour, for '
+before=$(asked); ok "the next one asks nobody" "$(login)$(( $(asked) - before ))" "logged-in-ok0"
+ok "only the key is open" "$("$W" status)" "Locked    global"
+ok "status lists it" "$("$W" status)" "Approved  global/one, "
+ok "ls marks it" "$("$W" ls | grep 'one ')" "approved, "
+ok "the log has what was opened" "$("$W" log 20)" "global/one for 1 hour"
+"$W" lock >/dev/null; before=$(asked); ok "a lock ends it" "$(login)$(( $(asked) - before ))" "logged-in-ok1"
 cp "$T/k2.pub" "$T/authorized"; ok "ssh logs in (RSA, always asks)" "$(login)" "logged-in-ok"
 ok "its prompt says once" "$(tail -1 "$T/prompts")" "this once"
 
 printf 'TOKEN=hunter2\nPLAIN="a b"\n' >"$T/.env"; "$W" set --file "$T/.env" --global >/dev/null
 ok "run gives the variables" "$("$W" run -- sh -c 'echo "$TOKEN/$PLAIN"')" "hunter2/a b"
+before=$(asked); ok "and again without asking" "$("$W" run -- sh -c 'echo "$TOKEN/$PLAIN"')$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "hunter2/a bhunter20"
+ok "its prompt has the set first and the command last" "$(grep 'open 2 variables' "$T/prompts" | tail -1)" 'PROMPT open 2 variables of global/default to your programs for 1 hour, for '
+ok "with no quote of the command's own" "$(grep 'open 2 variables' "$T/prompts" | tail -1)" "to run \"sh -c echo '\$TOKEN/\$PLAIN'\""
+ok "status lists a set's" "$("$W" status)" "Approved  global/default: PLAIN, TOKEN, "
+before=$(asked); ok "changing one still asks" "$(printf 'a b\n' | "$W" set PLAIN --global >/dev/null; echo $(( $(asked) - before )))" 1
 ok "run keeps the exit code" "$("$W" run -- sh -c 'exit 7' || echo $?)" 7
 echo prod | "$W" set KEY --set prod --space other >/dev/null
 ok "another space's set by name" "$("$W" run --set prod --space other -- sh -c 'echo $KEY')" "prod"
@@ -55,8 +69,6 @@ ok "ls shows names" "$("$W" ls)" "TOKEN"
 ok "ls marks what always asks" "$("$W" ls)" "always asks"
 ok "ls --json" "$("$W" ls --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" 4
 ok "get" "$("$W" get TOKEN)" "hunter2"
-code() { local c=0; "$@" >/dev/null 2>&1 || c=$?; echo "exit $c"; }
-asked() { grep -c PROMPT "$T/prompts" || true; }
 "$W" lock >/dev/null; before=$(asked)
 ok "ls NAME, while locked" "$(code "$W" ls TOKEN --global --set default)$("$W" ls TOKEN)" "TOKEN"
 if "$W" ls TOKEN | grep -q PLAIN; then echo "FAIL  ls NAME shows others"; fails=1; fi
@@ -65,7 +77,8 @@ ok "a key is not a variable" "$(code "$W" ls one)$(code "$W" ls one --set defaul
 ok "get, of none" "$(code "$W" get NOPE --global)" "exit 3"
 ok "none of those asked" "$(asked)" "$before"
 ok "get with an unlock adds nothing" "$("$W" get PLAIN --use-unlock --global | xxd -p)" "$(printf 'a b' | xxd -p)"
-"$W" get TOKEN --use-unlock >/dev/null; ok "and asks once" "$(( $(asked) - before ))" 1
+"$W" get PLAIN --use-unlock >/dev/null; ok "and asks once" "$(( $(asked) - before ))" 1
+"$W" get TOKEN --use-unlock >/dev/null; ok "another asks for itself" "$(( $(asked) - before ))" 2
 # As swamp runs it: under a program of that name, which no agent started. Its parent is gone by then.
 named() { "$W" lock >/dev/null; rm -f "$T/named"; ( (exec -a "$1" bash -c 'sleep 0.5; "$0" get TOKEN --use-unlock --global --as "Nightly build" >/dev/null; echo "$?" > "$1"' "$W" "$T/named") & ); for _ in $(seq 100); do [ -s "$T/named" ] && break; sleep 0.1; done; tail -1 "$T/prompts"; "$W" log 3; }
 ok "an automation says what it is for" "$(named swamp)" "Nightly build"
@@ -77,7 +90,7 @@ bash -c 'exec -a swamp bash -c "$0 get TOKEN --global >/dev/null; true"' "$W"; o
 ok "a value on the command line is refused" "$("$W" set A=b 2>&1 || true)" "Leave the value out"
 printf '1\n2\n' | "$W" set EXTRA1 EXTRA2 --global >/dev/null
 ok "rm one variable" "$("$W" rm EXTRA1 --global)$("$W" run -- sh -c 'echo "/${EXTRA1-gone}/$EXTRA2"')" "/gone/2"
-ok "always off" "$("$W" update two --no-always)$("$W" ls)" "global/two asks only while global is locked"
+ok "always off" "$("$W" update two --no-always)$("$W" ls)" "global/two doesn't ask every time"
 if "$W" ls | grep 'two ' | grep -q always; then echo "FAIL  still always asks"; fails=1; fi
 ok "always on" "$("$W" update one --always)$("$W" ls | grep 'one ')" "always asks"
 ok "always for a set" "$("$W" update --set prod --space other --always)" "other/prod asks every time"
@@ -111,6 +124,9 @@ ok "rm a key" "$("$W" rm two --global)$("$W" pub two 2>&1 || true)" "no key name
 ok "rm a set" "$("$W" rm --set prod --space other)" "Removed the set prod"
 if "$W" ls | grep -q hunter2; then echo "FAIL  ls shows a value"; fails=1; fi
 ok "the log has it" "$("$W" log 200)" "signed"
+"$W" lock >/dev/null; "$W" get TOKEN --use-unlock >/dev/null
+ok "watch has what is approved" "$("$W" watch | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["unlocked"], [(h["what"], h["seconds"] > 3500) for h in d["holds"]])')" "{} [('global/default/TOKEN', True)]"
+"$W" unlock --global >/dev/null
 ok "watch" "$("$W" watch | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["pending"], list(d["unlocked"]))')" "[] ['global']"
 ok "mobile --check" "$("$W" mobile --check)" "ward-phone-v1"
 ok "phone --check, its name before" "$("$W" phone --check)" "ward-phone-v1"
@@ -146,6 +162,16 @@ stop
 export WARD_TEST_ANSWER=locked; serve; unset WARD_TEST_ANSWER
 ok "a locked Mac without a phone gives up at once" "$(code "$W" get TOKEN --use-unlock --global)" "exit 6"; stop
 ok "not running has its code" "$(code "$W" get TOKEN --global)$(code "$W" ls TOKEN)$(code "$W" ls)" "exit 7exit 7exit 7"
+serve --unlock 2s; "$W" get TOKEN --use-unlock --global >/dev/null; before=$(asked)
+ok "an approval lasts as long as an unlock" "$("$W" status)" "Approved  global/default: TOKEN, "
+sleep 2.2; ok "and then ends" "$("$W" status | grep -c Approved || true)$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "0hunter21"; stop
+serve; before=$(asked); ok "none outlasts a restart" "$("$W" status | grep -c Approved || true)$("$W" get TOKEN --use-unlock --global)$(( $(asked) - before ))" "0hunter21"; stop
+serve --no-prompt
+(code "$W" run -- sh -c 'echo "never run"' >"$T/denied") & pids+=($!); DENIED=$!
+for _ in $(seq 50); do [ -n "$("$W" pending)" ] && break; sleep 0.1; done
+ok "pending names the set before the command" "$("$W" pending)" ": use global/default to run \"sh -c echo 'never run'\""
+ok "watch says what a yes does" "$("$W" watch | python3 -c 'import json,sys; p=json.load(sys.stdin)["pending"][0]; print(p["effect"], p["once"], p["seconds"], p["spaces"])')" "hold False 3600 ['global']"
+"$W" deny "$("$W" pending | head -1 | cut -d' ' -f1)" >/dev/null; wait $DENIED; ok "a denied run does not start" "$(cat "$T/denied")$("$W" pending)" "exit 1"; stop
 serve --no-prompt --hold 1s; ok "nobody answering has its code" "$(code "$W" get TOKEN --use-unlock --global)" "exit 5"; stop
 
 echo '{' >"$WARD_HOME/keyring.json"

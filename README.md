@@ -41,8 +41,9 @@ ward set --file .env        # imports a file
 ward run -- make deploy
 ```
 
-The first use asks for Touch ID and unlocks Ward for an hour. Use `ward lock` to lock it sooner, or
-`--always` to have a key ask every time:
+The first use of a key asks for Touch ID. That key can then be used for an hour without asking, and everything else
+still asks for itself. `ward run` asks once for all the variables it uses, and `ward unlock` opens everything at once.
+Use `ward lock` to lock it all sooner, or `--always` to have a key ask every time:
 
 ```sh
 ward update github --always
@@ -87,7 +88,7 @@ of keys and variables are not.
 brew upgrade ward
 ```
 
-The new version starts the next time Ward is locked.
+The new version starts once nothing is unlocked or approved. To have it at once, run `ward lock`.
 
 ## Uninstalling
 
