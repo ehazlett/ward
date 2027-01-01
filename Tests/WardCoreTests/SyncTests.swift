@@ -328,6 +328,30 @@ final class SyncTests: XCTestCase {
         XCTAssertThrowsError(try several(b, ["B", "A"], once: true)) { XCTAssertEqual(($0 as? WardError)?.kind, .notFound) }
     }
 
+    /// As above, where the other Mac moves one to another space that the person asking can read too.
+    func testSeveralFailWhenAnotherMacMovesOne() throws {
+        let (a, b) = try two(), who = within("strata")
+        func move(_ to: String, of from: String) throws { _ = try a.broker.shift(["A"], in: nil, of: [from], .space(to), always: nil, for: a.who); _ = a.broker.whenSynced() }
+        for undone in [false, true] {
+            b.lock(); b.sync()
+            var left = true
+            let done = DispatchSemaphore(value: 0) // The request fails at the first change, before the rest is done.
+            b.approver.answer = {
+                guard left else { return }
+                left = false
+                defer { done.signal() }
+                try move("strata", of: "global"); b.sync()
+                if undone { try move("global", of: "strata"); b.sync() }
+            }
+            isMeanwhile(_ = try several(b, ["B", "A"], for: who), "undone: \(undone)")
+            XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(b.broker.holds, []); b.approver.answer = {}
+            try asks(b, 1) { XCTAssertEqual(try several(b, ["B", "A"], for: who), ["A": "1", "B": "1"]) }
+            XCTAssertTrue(b.approver.reasons.last!.hasPrefix(undone ? "open B, A of global/default to" : "open A of strata/default and B of global/default to"), b.approver.reasons.last!)
+            if !undone { try move("global", of: "strata"); b.sync() }
+        }
+    }
+
     /// The space is open and not one yet, and only one of the two has the set.
     func testASetMovedByItsReadIsGiven() throws {
         for stays in [true, false] {

@@ -659,6 +659,44 @@ final class HoldTests: XCTestCase {
         XCTAssertEqual(what(b), b.holds.map(\.what)); XCTAssertFalse(what(b).contains("global/default/B"))
     }
 
+    func testSeveralEndTogetherAtTheTimeOfTheYes() throws {
+        let b = try broker(unlock: 2)
+        try set(b, ["A": "1", "B": "2", "C": "3"])
+        try asks(1) {
+            _ = try several(b, ["A", "B", "C"])
+            for s in [["A", "B"], ["C", "A"]] { Thread.sleep(forTimeInterval: 0.6); _ = try several(b, s) } // That doesn't make it longer.
+        }
+        XCTAssertEqual(what(b).count, 3)
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(what(b), [])
+        for n in ["A", "B", "C"] { try asks(1) { _ = try get(b, n) } }
+    }
+
+    /// One of the two spaces is unlocked: the prompt still has all of them, and only that one's stay open with it.
+    func testSeveralWhereOneSpaceIsUnlocked() throws {
+        let b = try broker()
+        try set(b, ["A": "g", "C": "g"]); try set(b, ["A": "s", "X": "s", "Y": "s"], "strata")
+        _ = try b.unlock("global", seconds: nil, for: outside)
+        try asks(1) { for _ in 0..<2 { XCTAssertEqual(try several(b, ["X", "C", "A"], for: strata), ["X": "s", "C": "g", "A": "s"]) } }
+        XCTAssertEqual(approver.reasons.last, "open X, A of strata/default and C, A of global/default to your programs for 1 hour, for Claude in strata to SHOW them")
+        XCTAssertEqual(what(b).filter { $0.hasPrefix("strata") }, ["strata/default/A", "strata/default/X"])
+        XCTAssertEqual(Set(what(b)).subtracting(["global/default/A", "global/default/C", "strata/default/A", "strata/default/X"]), [])
+        XCTAssertEqual(Array(b.unlocked.keys), ["global"])
+        try asks(1) { _ = try several(b, ["X", "Y"], for: strata) }
+        try asks(0) { _ = try several(b, ["C", "A"]) }
+    }
+
+    func testAYesForSomeDoesNotLetMoreGo() throws {
+        let setup = try broker()
+        try set(setup, ["A": "1", "B": "2", "C": "3"])
+        let b = try broker(prompts: false)
+        let more = waiting(b) { try self.several(b, ["A", "B", "C"]) }, id = b.pending[0].id, some = waiting(b) { try self.several(b, ["B", "A"]) }
+        try b.approve(b.pending[1].id); XCTAssertEqual(try some(), ["A": "1", "B": "2"])
+        XCTAssertEqual(b.pending.map(\.id), [id]); XCTAssertEqual(what(b), ["global/default/A", "global/default/B"])
+        try b.deny(id); XCTAssertThrowsError(try more())
+        XCTAssertEqual(what(b), ["global/default/A", "global/default/B"])
+    }
+
     func testThePromptForSeveralSaysWhereEachIs() throws {
         let b = try broker()
         try set(b, ["A": "g", "B": "g", "C": "g"]); try set(b, ["A": "s", "B": "s", "X": "s"], "strata")
