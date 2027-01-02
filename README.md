@@ -97,10 +97,13 @@ of keys and variables are not.
 ## Updating
 
 ```sh
-brew upgrade ward
+ward update
 ```
 
-The new version starts once nothing is unlocked or approved. To have it at once, run `ward lock`.
+On your Mac, this has Homebrew install the latest version, as `brew update && brew upgrade ward` does. The new version
+starts once nothing is unlocked or approved. To have it at once, run `ward lock`.
+
+In a VM, the same command [updates the client there](docs/usage.md#updating-the-client).
 
 ## Uninstalling
 

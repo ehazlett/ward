@@ -43,6 +43,10 @@
   and for requests that wait. `ward guest revoke VM` is the one that doesn't depend on names: `revoke --ssh NAME` looks the
   name up in `keyring.json`, which can't be checked without asking you, so look at the fingerprints it prints.
 - A new version of Ward starts only once such approvals have ended, like any other.
+- Ward never updates itself unasked. On a Mac, `ward update` runs Homebrew, which checks the download against the
+  checksum in Ward's tap, and the app is signed and notarized. In a VM, it downloads the client from Ward's releases on
+  GitHub, over HTTPS only, and installs it if it matches the checksum there and says it is that version. No option or
+  variable of Ward's changes where it looks.
 - Ward gets the calling process from the kernel, not from what the caller says. Each use is recorded in
   `log.jsonl`, without values.
 
@@ -84,6 +88,9 @@
 - With an app that supports it, a phone can allow a VM to read something until you revoke it, and revoking takes the
   Mac or SSH. To end a VM's approval from a phone, use the app's lock button if it shows such approvals. Otherwise
   unlock and then lock in the app, or run `ward lock` over SSH.
+- Updating the client in a VM trusts Ward's GitHub repository, as downloading it by hand does. The checksum comes from the
+  same release as the client, and the client isn't signed. So it catches a damaged download, and not a release that someone
+  changed: whoever can do that can run code in each VM that updates, as root if you use `sudo`.
 - Ward works out the current space from terminal labels, which other programs running as you can change. Check
   the prompt: it starts with what you would open, and its space. The names after that come from the program that asks.
 - A command that gets your variables can print, save or send them.

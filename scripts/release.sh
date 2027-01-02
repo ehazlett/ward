@@ -64,8 +64,14 @@ if [ "$verb" = build ]; then
   WARD_VERSION=$version scripts/build-app.sh "$dist"
   WARD_VERSION=$version scripts/build-guest.sh "$dist"
   (cd "$dist" && shasum -a 256 ward-linux-arm64 ward-linux-amd64 >ward-linux.sha256)
-  if strings "$app/Contents/MacOS/ward" | grep -q WARD_TEST_; then die "this is a test build, which approves everything"; fi
+  # Without a pipe: grep -q ends at the first match, which would fail what writes to it, and with it the check.
+  if grep -qa WARD_TEST_ "$app/Contents/MacOS/ward"; then die "this is a test build, which approves everything"; fi
   [ "$("$app/Contents/MacOS/ward" version)" = "ward $version ($(git rev-parse --short HEAD))" ] || die "the app does not say it is $version"
+  # Clients in VMs update themselves from this, and can't be fixed from here if it changes: the repository's address,
+  # these files' names, the format of their checksums, and a version that is "1.2.3 (COMMIT)". guest/update.go has the rest.
+  for guest in "${guests[@]:0:2}"; do
+    grep -qaF "$version ($(git rev-parse --short HEAD))" "$guest" || die "$guest does not say it is $version"
+  done
   if [ -n "$notarize" ]; then
     echo "Notarizing: Ward asks for the key, and Apple takes a few minutes…"
     ditto -c -k --keepParent "$app" "$dist/upload.zip"
