@@ -269,6 +269,17 @@ func TestStoppedUpdates(t *testing.T) {
 	}
 }
 
+// The new client is there by then, and is being tried.
+func TestStoppedWhileTryingTheNewClient(t *testing.T) {
+	g := release(t)
+	c := "#!/bin/sh\nkill -TERM $PPID\nsleep 20\necho 'ward 1.10.0 (abc1234)'\n"
+	g.serve[files+"ward-linux-arm64"], g.serve[files+checksums] = text(c), text(sum(c)+"  ward-linux-arm64\n")
+	start := time.Now()
+	if why := g.untouched(t); !strings.Contains(why, "stopped") || time.Since(start) > 10*time.Second {
+		t.Errorf("it said %q after %v", why, time.Since(start))
+	}
+}
+
 func TestNoPermission(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root may write anywhere, so this takes another user")
@@ -327,16 +338,18 @@ func TestOnlyCheckedHTTPS(t *testing.T) {
 		}
 	})
 	arm := files + "ward-linux-arm64"
-	t.Run("a redirect to HTTP", func(t *testing.T) {
-		g := release(t)
-		reached := false
-		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached = true }))
-		defer plain.Close()
-		g.serve[arm] = http.RedirectHandler(plain.URL, http.StatusFound).ServeHTTP
-		if why := g.untouched(t); !strings.Contains(why, "not HTTPS") || reached {
-			t.Errorf("it said %q, reached: %v", why, reached)
-		}
-	})
+	for _, path := range []string{arm, files + checksums} {
+		t.Run("a redirect to HTTP of "+filepath.Base(path), func(t *testing.T) {
+			g := release(t)
+			reached := false
+			plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached = true }))
+			defer plain.Close()
+			g.serve[path] = http.RedirectHandler(plain.URL, http.StatusFound).ServeHTTP
+			if why := g.untouched(t); !strings.Contains(why, "not HTTPS") || reached {
+				t.Errorf("it said %q, reached: %v", why, reached)
+			}
+		})
+	}
 	t.Run("redirects without end", func(t *testing.T) {
 		g := release(t)
 		g.serve[arm] = http.RedirectHandler(arm, http.StatusFound).ServeHTTP

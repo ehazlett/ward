@@ -48,6 +48,11 @@ ok "update has Homebrew do it" "$("$T/brew/bin/ward" update)$(told)" "Updated Wa
 ok "with these commands" "$(told)" "update
 upgrade --cask ehazlett/tap/ward"
 ok "nothing newer" "$("$T/brew/bin/ward" update)" "Ward is still 1.1.0"
+brew 'exit 1'
+ok "a failed brew update says so" "$("$T/brew/bin/ward" update 2>&1 || true)$(told), no more" "brew update failed or was stopped, so Ward may not be the latest version. Homebrew says why above.update, no more"
+ok "and exits 1" "$(code "$T/brew/bin/ward" update)" "exit 1"
+brew '[ $1 = update ]'
+ok "so does a failed upgrade" "$("$T/brew/bin/ward" update 2>&1 || true)$(code "$T/brew/bin/ward" update)" "brew upgrade --cask ehazlett/tap/ward failed or was stopped, so Ward may not be the latest version. Homebrew says why above.exit 1"
 brew '[ $1 = update ] && exit; echo READY; read -r answer; echo "got $answer"'
 ok "Homebrew can ask something" "$(onTerminal 'yes\n' "$T/brew/bin/ward" update)" "got yes
 Ward is still 1.1.0: Homebrew installed nothing newer.
