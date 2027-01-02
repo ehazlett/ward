@@ -56,6 +56,7 @@ Setup:
   uninstall              Stop Ward and remove it, keeping your keys
   init                   Create a keyring without installing
   serve                  Run in the foreground (--unlock 1h, --hold 2m, --no-prompt)
+  update                 Update Ward to the latest version
   version                Print the version
 
 Options:
@@ -431,6 +432,8 @@ func main() throws {
         }
         else if let name, quiet { FileHandle.standardOutput.write(Data(values[name]!.utf8)) }
         else if let name { print(values[name]!) } else { for (k, v) in values.sorted(by: { $0.key < $1.key }) { print("\(k)=\(v)") } }
+    case "update" where CommandLine.arguments.count == 2: // With nothing after it. Otherwise it is for keys and variables.
+        print(try Updater.run())
     case "update":
         let set = args.options["--set"], name = set == nil ? args.word(1, "The key's name") : nil
         let on = args.flags.contains("--always"), off = args.flags.contains("--no-always")

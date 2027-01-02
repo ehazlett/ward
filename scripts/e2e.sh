@@ -7,7 +7,7 @@ swift build --build-path .build-testing -Xswiftc -DWARD_TESTING --product ward -
 W=$PWD/.build-testing/debug/ward
 command -v go >/dev/null || { echo "Go is needed for the VMs' client: https://go.dev/dl" >&2; exit 1; }
 T=$(mktemp -d /tmp/ward-e2e.XXXX)
-export WARD_HOME=$T/w
+export WARD_HOME=$T/w WARD_TEST_BREW=$T/brew # Never the real Homebrew, which would update the installed Ward.
 pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null; rm -rf "$T"' EXIT
 fails=0
@@ -18,6 +18,46 @@ asked() { grep -c PROMPT "$T/prompts" || true; }
 stop() { kill "$SERVER"; wait "$SERVER" 2>/dev/null || true; }
 
 ok "version" "$("$W" version)$("$W" --version)" "ward built from sourceward built from source"
+# ward update, with an app and a Homebrew of this test's own, which writes down what it is told.
+mkdir -p "$T/brew/bin" "$T/brew/Caskroom/ward" "$T/Ward.app/Contents/MacOS"
+A=$T/Ward.app/Contents; cp "$W" "$A/MacOS/ward"; ln -s "$A/MacOS/ward" "$T/brew/bin/ward"
+plutil -create xml1 "$A/Info.plist"; plutil -insert CFBundleShortVersionString -string 1.0.0 "$A/Info.plist"
+brew() { printf '#!/bin/sh\necho "$*" >>"%s"\n%s\n' "$T/brew/log" "$1" >"$T/brew/bin/brew"; chmod +x "$T/brew/bin/brew"; rm -f "$T/brew/log"; }
+told() { cat "$T/brew/log" 2>/dev/null || echo nothing; }
+# Runs a command on a terminal of its own, types the keys once it says READY, and prints what it said and its exit code.
+cat >"$T/type.py" <<'PY'
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[2], sys.argv[2:])
+said, typed, end = b"", False, time.time() + 20
+while time.time() < end:
+    if not select.select([fd], [], [], 0.2)[0]: continue
+    try: more = os.read(fd, 4096)
+    except OSError: break
+    if not more: break
+    said += more
+    if b"READY" in said and not typed: typed = True; os.write(fd, sys.argv[1].encode().decode("unicode_escape").encode())
+else: os.kill(pid, 9); said += b"HUNG"
+print(said.decode(), "exit", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+onTerminal() { python3 "$T/type.py" "$@" | tr -d '\r'; }
+brew "[ \$1 = update ] || plutil -replace CFBundleShortVersionString -string 1.1.0 '$A/Info.plist'"
+ok "a build of one's own does not update itself" "$("$W" update 2>&1 || true)$(code "$W" update)$(told)" "brew install --cask ehazlett/tap/wardexit 1nothing"
+ok "update with anything after it is for keys" "$(code "$T/brew/bin/ward" update --always)$(code "$T/brew/bin/ward" update --global)$(code "$T/brew/bin/ward" update -- x)$(code "$T/brew/bin/ward" update --)$(told)" "exit 2exit 2exit 2exit 2nothing"
+ok "update has Homebrew do it" "$("$T/brew/bin/ward" update)$(told)" "Updated Ward from 1.0.0 to 1.1.0."
+ok "with these commands" "$(told)" "update
+upgrade --cask ehazlett/tap/ward"
+ok "nothing newer" "$("$T/brew/bin/ward" update)" "Ward is still 1.1.0"
+brew '[ $1 = update ] && exit; echo READY; read -r answer; echo "got $answer"'
+ok "Homebrew can ask something" "$(onTerminal 'yes\n' "$T/brew/bin/ward" update)" "got yes
+Ward is still 1.1.0: Homebrew installed nothing newer.
+ exit 0"
+brew "echo \$\$ >'$T/brew/pid'; echo READY; sleep 15; echo went on"
+ok "Ctrl-C stops Homebrew too" "$(onTerminal '\x03' "$T/brew/bin/ward" update)$(kill -0 "$(cat "$T/brew/pid")" 2>/dev/null && echo "still there")$(told)" "brew update failed or was stopped, so Ward may not be the latest version. Homebrew says why above.
+ exit 1update"
+brew "trap '' INT; echo READY; sleep 1"
+ok "and what would come next" "$(onTerminal '\x03' "$T/brew/bin/ward" update | tail -1)$(told), no more" " exit 1update, no more"
+
 ok "not set up says so" "$("$W" status 2>&1 || true)" "ward init"
 CODE=$("$W" init | grep -E '^ +[0-9A-Z]{4}-' | tr -d ' ')
 ok "recovery code" "${#CODE}" 39
