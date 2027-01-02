@@ -103,12 +103,16 @@ public final class Broker {
         var asked: Bool { prompted || shown }
         /// It had a yes of its own.
         var approved = false
+        /// For a signature: what allows it.
+        var line: KeyPermission?
         fileprivate var counted = false
         init(vm: String, isNew: Bool, isGone: @escaping () -> Bool) { (self.vm, self.isNew, self.isGone) = (vm, isNew, isGone) }
     }
 
     private final class Waiting {
-        let info: Pending, needs: [Space], kind: Kind, deadline: Double
+        let info: Pending, needs: [Space], deadline: Double
+        /// Only `Broker.renew` changes it.
+        var kind: Kind
         /// When it was made.
         let began = uptime()
         /// What the person is told here.
@@ -205,6 +209,7 @@ public final class Broker {
         ring = try home.load()
         guests = Guests(home: home, limits: options.guests, note: Self.noting(home, logging))
         guests.serve = { [weak self] link, vm in if let self { GuestProtocol.serve(link, vm, self) } }
+        guests.serveAgent = { [weak self] link, vm in if let self { GuestAgent.serve(link, vm, self) } }
         copy(ring)
         Thread.detachNewThread { [weak self] in while let self { self.askNext() } }
         Thread.detachNewThread { [weak self] in while self != nil { Thread.sleep(forTimeInterval: 1); self?.expire(); self?.guests.flush() } }
@@ -286,6 +291,7 @@ public final class Broker {
         defer { lock.unlock() }
         guard !isErased else { throw Self.erased }
         dropExpired()
+        let kind = renewed(kind, for: guest)
         // Looked up just before, and maybe changed since.
         guard Self.stands(kind, in: ring) else { throw Self.changedSince }
         if let keys = ready(needs, kind) { try checkRemoval(keys); return keys }
@@ -471,9 +477,11 @@ public final class Broker {
             letGo()
             let begun = list(things).map(\.what)
             if !begun.isEmpty { note("approved", w.info.caller, "\(begun.joined(separator: ", ")) for \(Self.duration(w.info.seconds))\(place)") }
-        case .guest(let things, asks: false) where terms >= 1:
+        case .guest(_, asks: false) where terms >= 1:
+            guard let g = w.guest else { break }
+            for other in waiting where other.guest?.vm == g.vm { other.kind = renewed(other.kind, for: other.guest) }
             // Only for what allowed it as it was asked for. What was changed meanwhile is for this read to see.
-            guard let g = w.guest, things.allSatisfy({ $0.guest?.change == guests.changes(of: g.vm) }) else { break }
+            guard case .guest(let things, _) = w.kind, things.allSatisfy({ $0.guest?.change == guests.changes(of: g.vm) }) else { break }
             held.start(things, with: keys, until: uptime() + w.info.seconds)
             letGo()
             if things.contains(where: { held.ends[$0] != nil }) { note("approved", w.info.caller, "\(g.names) for \(Self.duration(w.info.seconds)), through \(w.info.caller.command)\(g.why)\(place)") }
@@ -506,6 +514,14 @@ public final class Broker {
 
     // MARK: a VM's requests
 
+    /// A request to sign is for the VM's number of changes now, as long as what allows it that key stands: an `allow` or a
+    /// `revoke` of something else, while it waits, doesn't make each of several ask by itself. An approval is never
+    /// carried over, as only what waits comes here. With `lock` held.
+    private func renewed(_ kind: Kind, for guest: Guest?) -> Kind {
+        guard let guest, let line = guest.line, case .guest(_, let asks) = kind, let change = guests.change(of: guest.vm, with: line) else { return kind }
+        return .guest([.guestKey(vm: guest.vm, change: change, space: line.space, key: line.key)], asks: asks)
+    }
+
     private static let paused = WardError("Its requests are refused for a while.", .denied)
     private static func revoked(_ vm: String) -> WardError { WardError("\(Guests.who(vm)) was revoked.") }
 
@@ -534,6 +550,7 @@ public final class Broker {
         guard let g = w.guest, !g.counted else { return }
         g.counted = true
         if g.approved { guests.approved(g.vm, new: g.isNew); return }
+        w.kind = renewed(w.kind, for: g)
         // What the person did elsewhere is not the VM's doing: an `allow`, a `revoke`, a change.
         guard g.asked, let failure = w.failure, ![Self.changedSince, Self.erased].contains(failure as? WardError),
               case .guest(let things, _) = w.kind, things.allSatisfy({ $0.guest?.change == guests.changes(of: g.vm) }) else { return }
@@ -634,6 +651,9 @@ public final class Broker {
             case .variable(_, let set, let name): return Hold(what: "\(space)/\(set)/\(name)", seconds: end - now, space: space, set: set, name: name)
             case .guest(let vm, _, _, let set, let name):
                 return Hold(what: "\(space)/\(set)/\(name)", seconds: end - now, space: space, set: set, name: name, who: Guests.who(vm))
+            case .guestKey(let vm, _, _, let key):
+                guard let name = ring.sshKey(key, space: t.space)?.item.name else { return nil }
+                return Hold(what: "\(space)/\(name)", seconds: end - now, space: space, name: name, who: Guests.who(vm))
             }
         }
         // Two Macs can each have made a space of one name.
@@ -1044,9 +1064,10 @@ public final class Broker {
 
     /// Opens something with a yes for `things`. Where its keys won't do, the yes is of no more use, and
     /// the next request asks.
-    private func opening<T>(_ things: [Thing], _ body: () throws -> T) throws -> T {
+    private func opening<T>(_ things: [Thing], _ body: () throws -> T) throws -> T { try opening(where: things.contains, body) }
+    private func opening<T>(where things: (Thing) -> Bool, _ body: () throws -> T) throws -> T {
         do { return try body() } catch {
-            lock.withLock { if held.end(where: things.contains) { changed() } }
+            lock.withLock { if held.end(where: things) { changed() } }
             throw error
         }
     }
@@ -1313,9 +1334,166 @@ public final class Broker {
         }
     }
 
-    private func checkName(ofVM vm: String) throws {
+    // MARK: a VM's SSH keys
+
+    private static func canOpen(_ space: Space, _ ring: Keyring) -> Bool { ring.own.map { space.wraps[$0.id] != nil } ?? false }
+
+    /// What a VM's agent lists: the keys it is allowed that are there and that this Mac can open. Asks nobody.
+    func sshKeys(ofVM vm: String) -> [Item] {
+        let lines = guests.keys(of: vm), ring = lock.withLock { self.ring }
+        return lines.compactMap { k in ring.space(id: k.space).flatMap { Self.canOpen($0, ring) ? ring.sshKey(k.key, space: k.space)?.item : nil } }
+    }
+
+    /// What the person is asked for a VM's signature: for so long, or just this once when nil. The VM's name, the key's
+    /// and the time are never cut: nil if they don't fit. The program is first to go, and then the space's name.
+    /// Counted in Unicode scalars.
+    static func reason(_ vm: String, signsWith key: String, of space: String, for time: String?, through program: String) -> String? {
+        let name = quotable(key, max: .max)
+        for (p, s) in [(20, 30), (10, 30), (10, 12)] {
+            let place = cut(plain(space, max: .max), max: s), by = cut(plain(program, max: .max), max: p)
+            let text = time.map { "open the SSH key \"\(name)\" of \(place) to VM \(vm) for \($0), through \(by)" }
+                ?? "use the SSH key \"\(name)\" of \(place) just this once, for VM \(vm), through \(by)"
+            if text.unicodeScalars.count <= longestReason { return text }
+        }
+        return nil
+    }
+    /// Whether that fits whatever the time and the program are, so that it never depends on those.
+    private static func fits(key: String, of space: String, for vm: String) -> Bool {
+        ["59 minutes", nil].allSatisfy { reason(vm, signsWith: key, of: space, for: $0, through: "0123456789") != nil }
+    }
+
+    /// Signs for a VM with a key it is allowed, once the person has said so. Only a yes for this VM and this key lets
+    /// the next one go on without asking.
+    func sign(_ data: Data, with publicKey: Data, flags: UInt32, ofVM vm: String, on link: Connection, for caller: Caller) throws -> Data {
+        guard let (line, change) = guests.findKey(publicKey, of: vm, on: link) else {
+            guests.count(vm, "blocked", "an SSH key it is not allowed")
+            throw WardError("It is not allowed that key.")
+        }
+        let before = lock.withLock { ring }, guest = Guest(vm: vm, isNew: false) { link.isHungUp }
+        guest.line = line
+        var name: String?, isCounted = false
+        do {
+            guard let space = before.space(id: line.space), Self.canOpen(space, before), let (item, strict) = before.sshKey(publicKey, space: space.id) else {
+                throw WardError("It is not there, or this Mac cannot open it yet.")
+            }
+            name = plain(item.name, max: 80)
+            guest.names = "\(plain(space.name, max: 80))/\(name!)"
+            let asks = line.always || strict, by = caller.command, purpose = "sign in with \"\(quotable(item.name, max: .max))\" of \(plain(space.name, max: 80)), through \(by)"
+            guest.purpose = purpose
+            guard Self.fits(key: item.name, of: space.name, for: vm),
+                  let text = Self.reason(vm, signsWith: item.name, of: space.name, for: asks ? nil : Self.duration(min(options.unlock, Self.longest)), through: by) else {
+                guests.count(vm, "blocked", "too long for a prompt", name: name)
+                isCounted = true
+                throw WardError("Its prompt would be too long.")
+            }
+            let thing = Thing.guestKey(vm: vm, change: change, space: space.id, key: publicKey)
+            let given = try authorize([space], for: caller, purpose: purpose, as: .guest([thing], asks: asks), saying: text, guest: guest)
+
+            // As a read has it: with what other Macs did, which can also bring the key that the permission was made with.
+            let (now, keys) = try tidy(given, only: space.id)
+            func isThis(_ t: Thing) -> Bool { if case .guestKey(vm, _, space.id, publicKey) = t { true } else { false } }
+            let key = try opening(where: isThis) { () throws -> SSHKey in
+                guard let here = now.space(id: space.id), let opens = keys[here.id], let (found, strict) = now.sshKey(publicKey, space: here.id), guest.approved || !strict else { throw Self.changedSince }
+                guard Crypto.isGenuine(line, vm: vm, in: here, keys) == true else { throw WardError("What allows it was changed outside Ward, or its key is gone. Allow it again.") }
+                let key = try SSHKey(wire: Crypto.open(found, space: here, key: opens))
+                guard key.publicKey == publicKey else { throw WardError("\(name!) is not the key that its record says.") }
+                return key
+            }
+            let signature = try key.sign(data, flags: flags)
+            guard guests.still(line, of: vm, on: link) else { throw Self.revoked(vm) }
+            note("signed", caller, "\(guest.names), through \(by)")
+            return signature
+        } catch {
+            let isNo = (error as? WardError)?.kind == .denied
+            // As for a read.
+            if guest.asked { note(isNo ? "refused" : "failed", caller, "\(guest.names), through \(caller.command)" + (isNo ? "" : ": \(error.localizedDescription)")) }
+            else if !isCounted { guests.count(vm, isNo ? "blocked" : "failed", isNo ? "refused, as it has to pause" : "a signature that nobody was asked about", name: name) }
+            throw error
+        }
+    }
+
+    /// Lets a VM list these SSH keys and ask to sign with them from now on, and makes its agent's socket, once the person
+    /// has said so. They are looked for as `ward update` does, in the first of `places` that has them all.
+    func allowKeys(_ vm: String, _ names: [String], of places: [String], always: Bool, for caller: Caller) throws {
+        try checkName(ofVM: vm, withKeys: true)
+        let names = names.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        guard !names.isEmpty else { throw WardError("Say which SSH keys it may use.") }
+        let revokes = try guests.begin(vm, .keys)
+        defer { guests.ended(vm, .keys) }
+
+        let before = lock.withLock { ring }
+        func key(_ n: String, _ s: Space, _ ring: Keyring) -> Item? { ring.items.first { $0.kind == .ssh && $0.space == s.id && $0.name == n } }
+        let homes = places.flatMap(before.usable)
+        guard let space = homes.first(where: { s in names.allSatisfy { key($0, s, before) != nil } }) else {
+            guard let missing = names.first(where: { n in !homes.contains { key(n, $0, before) != nil } }) else { throw WardError("Those are not all in one space. Allow them one space at a time.") }
+            if let shut = places.flatMap(before.spaces(named:)).first(where: { !Self.canOpen($0, before) && key(missing, $0, before) != nil }) {
+                throw WardError("\(plain(shut.name, max: 60)) was made on another Mac, which has not let this one open it yet. Unlock it there.")
+            }
+            throw WardError("There is no key named \(plain(missing, max: 60)) in \(places.map { plain($0, max: 80) }.joined(separator: " or ")).", .notFound)
+        }
+        let wanted = try names.map { n -> (name: String, key: Data, asks: Bool) in
+            guard let k = key(n, space, before)?.publicKey, SSHKey.isPublic(k), let same = before.sshKey(k, space: space.id) else { throw WardError("The record of \(plain(n, max: 60)) is damaged.") }
+            // It can be there under another name too, which is then the one in the prompt for a signature.
+            for n in [n, same.item.name] where !Self.fits(key: n, of: space.name, for: vm) {
+                throw WardError("The prompt for a signature with \(plain(n, max: 80)) would be too long to show. Give the VM or the key a shorter name.")
+            }
+            return (n, k, same.asks)
+        }
+        let publicKeys = wanted.reduce(into: [Data]()) { if !$0.contains($1.key) { $0.append($1.key) } }
+        try guests.checkRoom(forKeys: publicKeys, of: vm)
+
+        func list(_ some: [(name: String, key: Data, asks: Bool)]) -> String { some.map { quotable($0.name, max: .max) }.joined(separator: ", ") }
+        let strict = wanted.filter { always || $0.asks }, lasting = wanted.filter { !always && !$0.asks }
+        let how = lasting.isEmpty ? "asking each time" : "each for \(Self.duration(min(options.unlock, Self.longest))) per yes"
+        let what = lasting.isEmpty || strict.isEmpty ? list(wanted) : "\(list(lasting)); asking each time: \(list(strict))"
+        let purpose = "let VM \(vm) USE SSH keys UNTIL REVOKED, \(how), of \(plain(space.name, max: .max)): \(what)"
+        // A name that is not shown must not be allowed. Only who asks is ever cut.
+        let room = Self.longestReason - (purpose + " (asked by )").unicodeScalars.count
+        guard room >= 10 else { throw WardError("Those names are too long to show in one prompt. Allow fewer at a time, or give the VM a shorter name.") }
+        let given = try authorize([space], for: caller, purpose: purpose, as: .permit(vm: vm, .keys), saying: "\(purpose) (asked by \(cut(plain(caller.who), max: room)))", terms: 2)
+        onPermit()
+
+        // Only what opens proves that a name is this key's: someone could have changed that in the file.
+        let (now, keys) = try tidy(given, only: space.id)
+        guard let here = now.space(id: space.id), let opens = keys[here.id], here.check == nil || Crypto.isKey(opens, of: here) else { throw Self.changedSince }
+        for w in wanted {
+            guard let item = key(w.name, here, now), item.publicKey == w.key, now.sshKey(w.key, space: here.id)?.asks == w.asks else { throw Self.changedSince }
+            guard try SSHKey(wire: Crypto.open(item, space: here, key: opens)).publicKey == w.key else { throw WardError("\(w.name) is not the key that its record says.") }
+        }
+        try guests.add(publicKeys.map { k in
+            var line = KeyPermission(space: here.id, key: k, always: always)
+            line.tag = try Crypto.guestTag(line, vm: vm, key: opens)
+            return line
+        }, to: vm, since: revokes)
+        lock.withLock { if held.end(where: { $0.isOf(vm: vm) }) { changed() } }
+        note("allowed", caller, "VM \(vm): SSH keys of \(plain(space.name, max: 80)): \(list(wanted))\(always ? ", asking each time" : "")")
+    }
+
+    /// Takes SSH keys away from a VM: by name, in whichever space, or by fingerprint. Asks nobody and waits for nobody:
+    /// once it returns, no further signature with them goes out. Says which those were, and what is left.
+    @discardableResult func revokeKeys(_ vm: String, _ names: [String], for caller: Caller) throws -> [String] {
+        guard !names.isEmpty else { throw WardError("Say which SSH keys.") }
+        let before = lock.withLock { ring }
+        func isNamed(_ n: String, _ k: KeyPermission) -> Bool { n == SSHKey.fingerprint(k.key) || before.names(ofKey: k.key, space: k.space).contains(n) }
+        guard let r = guests.revoke(keys: { k in names.contains { isNamed($0, k) } }, of: vm) else { throw WardError("No VM named \(plain(vm, max: 40)) is allowed anything.", .notFound) }
+        _ = end(vm, r, [.keys]) { _, things in things.contains { t in if case .guestKey(_, _, _, let key) = t { r.keys.contains { $0.key == key } } else { false } } }
+        func told(_ k: KeyPermission) -> String {
+            let space = before.space(id: k.space).map { plain($0.name, max: 80) }
+            return [before.sshKey(k.key, space: k.space).map { plain($0.item.name, max: 80) }, space.map { "of \($0)" }, SSHKey.fingerprint(k.key)].compactMap { $0 }.joined(separator: " ")
+        }
+        if r.all || !r.keys.isEmpty || r.wasWaiting { note("revoked", caller, "VM \(vm)\(r.keys.isEmpty ? ": the SSH keys that were being allowed" : ": SSH key \(r.keys.map(told).joined(separator: ", "))")") }
+        try checkSaved(r)
+        let notes = r.keys.map { "Taken back: \(told($0))" } + (r.keysLeft.isEmpty ? ["VM \(vm) may use no SSH key now."] : r.keysLeft.map { "VM \(vm) may still use: \(told($0))" })
+        let missing = r.wasWaiting ? [] : names.filter { n in !r.keys.contains { isNamed(n, $0) } }
+        if !missing.isEmpty {
+            throw WardError((["VM \(vm) was not allowed an SSH key \(missing.map { plain($0, max: 80) }.joined(separator: ", ")).\(r.keys.isEmpty ? "" : " The rest is revoked.")"] + notes).joined(separator: "\n"), .notFound)
+        }
+        return notes
+    }
+
+    private func checkName(ofVM vm: String, withKeys: Bool = false) throws {
         guard Guests.isName(vm) else { throw WardError("A VM's name is small letters, digits and dashes, up to 32.") }
-        let path = home.guestSocket(vm), room = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+        let path = withKeys ? home.guestAgentSocket(vm) : home.guestSocket(vm), room = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
         guard path.utf8.count <= room else { throw WardError("The socket's path would be too long for macOS, which takes \(room) characters: \(path)") }
     }
 
@@ -1431,13 +1609,13 @@ public final class Broker {
     @discardableResult func revokeGuest(_ vm: String, _ names: [String]?, for caller: Caller) throws -> [String] {
         guard let r = guests.revoke(names, of: vm) else { throw WardError("No VM named \(plain(vm, max: 40)) is allowed anything.", .notFound) }
         let gone = r.permissions.map(\.name)
-        let ended = end(vm, r, names == nil ? [.names, .spaces] : [.names]) { _, things in things.contains { t in names?.contains(t.guest?.name ?? "") ?? true } }
+        let ended = end(vm, r, names == nil ? [.names, .spaces, .keys] : [.names]) { _, things in things.contains { t in names.map { n in t.guestVariable.map(n.contains) ?? false } ?? true } }
         let asked = (names ?? []).filter { !gone.contains($0) && ended.contains($0) }
         if r.all || !gone.isEmpty || !asked.isEmpty { note("revoked", caller, "VM \(vm)\(r.all ? "" : ": \((gone + asked).joined(separator: ", "))")") }
         try checkSaved(r)
         let before = lock.withLock { ring }, asks = guests.all.first { $0.name == vm }?.asks ?? []
         let again = (names ?? []).filter { n in do { _ = try Self.place(of: n, asks: asks, in: before); return true } catch { return error as? Nowhere == .ambiguous } }
-        let notes = again.isEmpty ? [] : ["VM \(vm) may still ask you for \(again.map { plain($0, max: 60) }.joined(separator: ", ")). To end that too, revoke the space with --space."]
+        let notes = again.isEmpty ? r.keys.isEmpty ? [] : ["Nor may it use an SSH key."] : ["VM \(vm) may still ask you for \(again.map { plain($0, max: 60) }.joined(separator: ", ")). To end that too, revoke the space with --space."]
         let missing = (names ?? []).filter { !gone.contains($0) && !asked.contains($0) }
         if !missing.isEmpty {
             throw WardError((["VM \(vm) was not allowed \(missing.map { plain($0, max: 60) }.joined(separator: ", ")).\(gone.isEmpty && asked.isEmpty ? "" : " The rest is revoked.")"] + notes).joined(separator: " "), .notFound)
@@ -1476,14 +1654,14 @@ public final class Broker {
     /// with the VM gone. Gives back the names that were approved, or asked for by what it ended.
     private func end(_ vm: String, _ r: Guests.Revoked, _ what: [Guests.What], where ends: (Guest, [Thing]) -> Bool) -> Set<String> {
         lock.withLock {
-            var names = r.cut.union(held.ends.keys.filter { $0.isOf(vm: vm) }.compactMap { $0.guest?.name })
+            var names = r.cut.union(held.ends.keys.filter { $0.isOf(vm: vm) }.compactMap(\.guestVariable))
             held.end { $0.isOf(vm: vm) }
             for w in waiting where !w.settled {
                 switch w.kind {
                 case .permit(vm, let of) where what.contains { $0 == of }: w.failure = Guests.revoked(vm)
                 case .guest(let things, _):
                     guard let guest = w.guest, guest.vm == vm, r.all || ends(guest, things) else { continue }
-                    names.formUnion(things.compactMap { $0.guest?.name })
+                    names.formUnion(things.compactMap(\.guestVariable))
                     w.failure = Self.revoked(vm)
                 default: break
                 }
@@ -1516,6 +1694,13 @@ public final class Broker {
                 }
                 var guest = Reply.Guest(name: g.name, socket: g.socket, problem: g.problem, paused: g.paused, permissions: permissions)
                 guest.newPaused = g.newPaused
+                (guest.agentSocket, guest.agentProblem) = (g.agentSocket, g.agentProblem)
+                guest.keys = g.keys.isEmpty ? nil : g.keys.map { k in
+                    let thing = Thing.guestKey(vm: g.name, change: g.change, space: k.space, key: k.key), space = ring.space(id: k.space), found = ring.sshKey(k.key, space: k.space)
+                    return .init(name: found?.item.name, fingerprint: SSHKey.fingerprint(k.key), space: space?.name ?? "?", always: k.always, asks: k.always || found?.asks == true,
+                                 tooLong: found.map { !Self.fits(key: $0.item.name, of: space?.name ?? "?", for: g.name) } ?? false,
+                                 state: space.flatMap { s in found == nil ? nil : state(Crypto.isGenuine(k, vm: g.name, in: s, keys(k.space, [thing]))) } ?? .missing, seconds: ends[thing].map { $0 - now })
+                }
                 guard !g.asks.isEmpty else { return guest }
                 // One for all spaces of a name, and one for each that is gone.
                 var spaces: [Reply.Guest.Asks] = []
@@ -1531,7 +1716,7 @@ public final class Broker {
                                         tooLong: long.isEmpty ? nil : long))
                 }
                 guest.spaces = spaces
-                let others = list(ends.keys.filter { $0.guest?.vm == g.name && !named.contains($0) })
+                let others = list(ends.keys.filter { $0.isOf(vm: g.name) && $0.guestVariable != nil && !named.contains($0) })
                 guest.approved = others.isEmpty ? nil : others
                 return guest
             }
@@ -2144,6 +2329,8 @@ public final class Broker {
     private let logging = DispatchQueue(label: "ward.log")
     /// Names and commands, never a secret.
     private func note(_ event: String, _ caller: Caller, _ detail: String) { Self.noting(home, logging)(event, caller, detail) }
+    /// What went wrong with Ward itself.
+    func say(_ problem: String) { note("failed", Caller(pid: 0, command: "serve"), problem) }
     /// The same for what has no broker.
     private static func noting(_ home: Home, _ logging: DispatchQueue) -> (String, Caller, String) -> Void {
         { event, caller, detail in

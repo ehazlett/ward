@@ -5,6 +5,9 @@ import Foundation
 // or SSH carries into it, and asks there for others where the person lets it. Whatever opens that socket is
 // "VM NAME": nothing tells one from another, so nothing the other side says is taken as more than names of
 // variables, and a reason that is only shown.
+//
+// With SSH keys allowed it has a second one, `guest/NAME.ssh.sock`, which is an SSH agent with only those
+// (`GuestAgent`). Neither answers what is the other's.
 
 /// A variable that a VM may read, in one set of one space.
 struct Permission: Codable, Equatable {
@@ -29,7 +32,22 @@ struct Asking: Codable, Equatable {
     var tag = Data()
 }
 
-/// The VMs: what each may read and ask for, its socket, and how often it may ask. All of that is this Mac's
+/// An SSH key that a VM may use.
+struct KeyPermission: Codable, Equatable {
+    /// The space's id.
+    var space: String
+    /// Its public half, as the agent's clients name it. So a rename keeps this, and another key of that name doesn't have it.
+    var key: Data
+    /// Each signature asks, and a yes opens nothing.
+    var always: Bool
+    /// Made with the space's key, as a variable's permission's is. A line added to the file can have a key listed and
+    /// asked for. It gets no signature.
+    var tag = Data()
+
+    func covers(_ other: KeyPermission) -> Bool { (space, key, always) == (other.space, other.key, other.always) }
+}
+
+/// The VMs: what each may read, use and ask for, its sockets, and how often it may ask. All of that is this Mac's
 /// alone, in `guests.json`, which is read at the start and written from memory.
 ///
 /// It has a lock of its own, for which nothing waits long. The broker's may be held when it is taken,
@@ -54,6 +72,14 @@ final class Guests {
         var log = 600.0
         /// The longest value given, or all those of one request.
         var value = 1 << 20
+        /// The SSH keys that one VM may have.
+        var keys = 16
+        /// A VM's connections to its agent. Past them it waits, as ssh takes any failure for having no keys.
+        var agentConnections = 16
+        /// Messages to the agent at once, and then so many a second. Past them it waits for its answer.
+        var agentBurst = 600.0, agentRate = 10.0
+        /// How long such a connection may say nothing, and how long while another one waits for its place.
+        var agentIdle = 600.0, agentIdleBusy = 60.0
     }
 
     private struct File: Codable {
@@ -61,14 +87,24 @@ final class Guests {
         var guests: [String: [Permission]] = [:]
         /// Left out when there are none. A Ward from before this ignores it, and gives such a VM nothing.
         var asks: [String: [Asking]]?
+        /// The same for SSH keys.
+        var keys: [String: [KeyPermission]]?
     }
+    /// Tells one agent's socket from a later one of the same VM.
+    private final class Mark {}
+    private struct Agent { let server: SocketServer, mark: Mark }
     private struct VM {
         var permissions: [Permission] = []
         /// In the order in which they are looked in.
         var asks: [Asking] = []
-        var isEmpty: Bool { permissions.isEmpty && asks.isEmpty }
+        /// In the order in which they were allowed.
+        var keys: [KeyPermission] = []
+        var isEmpty: Bool { permissions.isEmpty && asks.isEmpty && keys.isEmpty }
         var server: SocketServer?
         var problem: String?
+        /// There while it may use a key.
+        var agent: Agent?
+        var agentProblem: String?
     }
     /// What is remembered of a name while Ward runs, also once the VM is revoked.
     private struct Record {
@@ -76,11 +112,13 @@ final class Guests {
         var changes = 0
         var allowing: [What: Allowing] = [:]
         var tokens: Double, counted: Double
+        /// For its agent. Below none, its next answers are as late as it takes to make up for that.
+        var agentTokens: Double, agentCounted: Double
         /// For what it is allowed by name, and for the rest.
         var known = Pause(), new = Pause()
     }
     /// What an `allow` is for.
-    enum What { case names, spaces }
+    enum What { case names, spaces, keys }
     /// Raised by every `revoke` that is to undo an `allow` which waits meanwhile, and how many wait.
     private struct Allowing { var revokes = 0, waiting = 0 }
     private struct Pause {
@@ -94,19 +132,26 @@ final class Guests {
     }
     /// `names` are those it asks for, and `isNew` is whether it asks for or lists what wasn't allowed by name when
     /// it began, which it stays. Once ended, no value goes out on it, whatever it may by then.
-    private struct Link { let connection: Connection, vm: String; var names: Set<String> = [], isNew = false, isEnded = false }
+    /// Those of its agent are counted apart. `key` is what one is to sign with, until the answer is out.
+    private struct Link { let connection: Connection, vm: String; var isAgent = false, names: Set<String> = [], isNew = false, key: Data?, isEnded = false }
     private struct Count { var last: Double, more = 0, name: String? = nil }
     private struct Kind: Hashable { let vm, event, what: String }
 
-    private let lock = NSLock()
+    /// Signalled to all when a connection to an agent ends, and with every change to what VMs have: those waiting for
+    /// a place can be of several VMs.
+    private let lock = NSCondition()
     private let home: Home
     private let limits: Limits
     private let note: (_ event: String, _ caller: Caller, _ detail: String) -> Void
     /// Answers a connection to a VM's socket.
     var serve: (Connection, String) -> Void = { _, _ in }
+    /// Answers one to a VM's agent.
+    var serveAgent: (Connection, String) -> Void = { _, _ in }
     private var vms: [String: VM] = [:]
     private var records: [String: Record] = [:]
     private var links: [ObjectIdentifier: Link] = [:]
+    /// How many connections wait for a place at a VM's agent.
+    private var queued: [String: Int] = [:]
     private var counts: [Kind: Count] = [:]
     /// The keys are gone, or are to be. Nothing is read or allowed from then on.
     private var isErased = false
@@ -128,7 +173,7 @@ final class Guests {
         (self.home, self.limits, self.note) = (home, limits, note)
         load()
     }
-    deinit { vms.values.forEach { $0.server?.stop() } }
+    deinit { vms.values.forEach { $0.server?.stop(); $0.agent?.server.stop() } }
 
     // MARK: the file
 
@@ -137,7 +182,7 @@ final class Guests {
         guard let data = try? Data(contentsOf: home.guests), let file = try? JSONDecoder.stable.decode(File.self, from: data), file.version == 1 else {
             let aside = home.guestsDamaged
             if rename(home.guests.path, aside.path) == 0 {
-                say("guests.json is damaged, so no VM may read anything. It is kept as \(aside.path). Allow the variables again with: ward guest allow")
+                say("guests.json is damaged, so no VM may read or use anything. It is kept as \(aside.path). Allow the variables and keys again with: ward guest allow")
             } else {
                 blocked = "\(home.guests.path) is damaged and could not be moved away: \(String(cString: strerror(errno)))"
                 say(blocked!)
@@ -146,9 +191,9 @@ final class Guests {
         }
         // Whoever can write to the file wrote these. They become paths and are shown before any tag can be checked.
         var left = 0
-        for vm in Set(file.guests.keys).union(file.asks?.keys.map { $0 } ?? []).sorted() {
-            let permissions = file.guests[vm] ?? [], asks = file.asks?[vm] ?? []
-            guard Self.isName(vm), vms.count < limits.vms else { left += max(1, permissions.count + asks.count); continue }
+        for vm in Set(file.guests.keys).union(file.asks?.keys.map { $0 } ?? []).union(file.keys?.keys.map { $0 } ?? []).sorted() {
+            let permissions = file.guests[vm] ?? [], asks = file.asks?[vm] ?? [], keys = file.keys?[vm] ?? []
+            guard Self.isName(vm), vms.count < limits.vms else { left += max(1, permissions.count + asks.count + keys.count); continue }
             var taken = VM()
             for p in permissions {
                 guard Self.isVariable(p.name), Self.isSet(p.set), !taken.permissions.contains(where: { $0.name == p.name }) else { left += 1; continue }
@@ -158,6 +203,10 @@ final class Guests {
                 // `guest ls` shows the id of a space that is gone.
                 guard Self.isID(a.space), taken.asks.count < limits.spaces, !taken.asks.contains(where: { $0.space == a.space }) else { left += 1; continue }
                 taken.asks.append(a)
+            }
+            for k in keys {
+                guard Self.isID(k.space), SSHKey.isPublic(k.key), taken.keys.count < limits.keys, !taken.keys.contains(where: { $0.key == k.key }) else { left += 1; continue }
+                taken.keys.append(k)
             }
             if !taken.isEmpty { vms[vm] = taken }
         }
@@ -169,48 +218,96 @@ final class Guests {
     }
     private func save(_ next: [String: VM]) throws {
         if let blocked { throw WardError(blocked) }
-        let asks = next.mapValues(\.asks).filter { !$0.value.isEmpty }
-        try Push.save(File(guests: next.mapValues(\.permissions).filter { !$0.value.isEmpty }, asks: asks.isEmpty ? nil : asks), home.guests)
+        let asks = next.mapValues(\.asks).filter { !$0.value.isEmpty }, keys = next.mapValues(\.keys).filter { !$0.value.isEmpty }
+        try Push.save(File(guests: next.mapValues(\.permissions).filter { !$0.value.isEmpty }, asks: asks.isEmpty ? nil : asks, keys: keys.isEmpty ? nil : keys), home.guests)
     }
 
     // MARK: sockets
 
-    /// Makes the socket of each VM, and removes those of none. What goes wrong is told, and stops nothing.
+    /// Makes the sockets of each VM, and removes those of none. What goes wrong is told, and stops nothing.
     func start() {
         lock.withLock {
             guard !isErased else { return }
-            let mine = Set(vms.keys.map { home.guestSocket($0) })
+            let mine = Set(vms.keys.map { home.guestSocket($0) } + vms.filter { !$0.value.keys.isEmpty }.keys.map { home.guestAgentSocket($0) })
             for f in (try? FileManager.default.contentsOfDirectory(atPath: home.guestFolder.path)) ?? [] where f.hasSuffix(".sock") {
                 let path = home.guestFolder.appendingPathComponent(f).path
                 if !mine.contains(path) { unlink(path) }
             }
-            for vm in vms.keys.sorted() where vms[vm]!.server == nil {
-                do { vms[vm]!.server = try listen(vm) } catch {
-                    vms[vm]!.problem = error.localizedDescription
-                    note("failed", Caller(pid: 0, command: "guest", agent: Self.who(vm)), error.localizedDescription)
-                }
+            func failed(_ vm: String, _ error: Error) -> String {
+                note("failed", Caller(pid: 0, command: "guest", agent: Self.who(vm)), error.localizedDescription)
+                return error.localizedDescription
+            }
+            for vm in vms.keys.sorted() {
+                if vms[vm]!.server == nil { do { vms[vm]!.server = try listen(vm) } catch { vms[vm]!.problem = failed(vm, error) } }
+                if vms[vm]!.agent == nil, !vms[vm]!.keys.isEmpty { do { vms[vm]!.agent = try listenAgent(vm) } catch { vms[vm]!.agentProblem = failed(vm, error) } }
             }
         }
     }
-    func stop() { lock.withLock { for vm in vms.keys { vms[vm]!.server?.stop(); vms[vm]!.server = nil } } }
+    func stop() {
+        lock.withLock {
+            for vm in vms.keys {
+                vms[vm]!.server?.stop(); vms[vm]!.server = nil
+                vms[vm]!.agent?.server.stop(); vms[vm]!.agent = nil
+            }
+            lock.broadcast()
+        }
+    }
 
     private func listen(_ vm: String) throws -> SocketServer {
-        let folder = home.guestFolder, path = home.guestSocket(vm)
+        try listen(home.guestSocket(vm), admit: { [weak self] in self?.admit($0, vm) ?? false }) { guests, link in guests.serve(link, vm) }
+    }
+    private func listenAgent(_ vm: String) throws -> Agent {
+        let mark = Mark()
+        // It waits on the thread that accepts, which is this socket's alone. Those after it wait in the kernel's queue.
+        let server = try listen(home.guestAgentSocket(vm), admit: { [weak self] link in
+            var waited = false
+            while true {
+                guard let self else { return false } // Held for no longer than one look.
+                if let isIn = self.place(for: link, of: vm, at: mark, last: waited) { return isIn }
+                if !waited { waited = true; self.count(vm, "slowed", "too many connections at once") }
+            }
+        }) { guests, link in guests.serveAgent(link, vm) }
+        return Agent(server: server, mark: mark)
+    }
+    private func listen(_ path: String, admit: @escaping (Connection) -> Bool, _ serve: @escaping (Guests, Connection) -> Void) throws -> SocketServer {
+        let folder = home.guestFolder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
         if let live = try? Connection(to: path) { live.close(); throw WardError("Something else listens on \(path).") }
-        return try SocketServer(path: path, admit: { [weak self] in self?.admit($0, vm) ?? false }) { [weak self] link in
+        return try SocketServer(path: path, admit: admit) { [weak self] link in
             guard let self else { return }
-            self.serve(link, vm)
-            self.lock.withLock { self.links[ObjectIdentifier(link)] = nil } // Before it is closed, so that none is shut down after.
+            serve(self, link)
+            self.lock.withLock { self.links[ObjectIdentifier(link)] = nil; self.lock.broadcast() } // Before it is closed, so that none is shut down after.
         }
     }
+
+    /// Notes a connection to a VM's agent once there is a place for it, or says that there is none to come: the socket
+    /// that it came on is no longer the VM's. Nil when it is to ask again. `last` has it wait first, for a second at most.
+    private func place(for link: Connection, of vm: String, at mark: Mark, last waited: Bool) -> Bool? {
+        lock.withLock { () -> Bool? in
+            func isMine() -> Bool { !isErased && vms[vm]?.agent?.mark === mark }
+            func isFull() -> Bool { links.values.filter { $0.isAgent && $0.vm == vm }.count >= limits.agentConnections }
+            if waited, isMine(), isFull() {
+                queued[vm, default: 0] += 1
+                let until = Date(timeIntervalSinceNow: 1)
+                while isMine(), isFull(), lock.wait(until: until) {}
+                queued[vm]! -= 1
+            }
+            guard isMine() else { return false }
+            guard !isFull() else { return nil }
+            links[ObjectIdentifier(link)] = Link(connection: link, vm: vm, isAgent: true)
+            return true
+        }
+    }
+    /// How long a connection to a VM's agent may say nothing.
+    func agentIdle(_ vm: String) -> Double { lock.withLock { queued[vm, default: 0] > 0 ? limits.agentIdleBusy : limits.agentIdle } }
 
     /// Notes a connection, or turns it away.
     private func admit(_ link: Connection, _ vm: String) -> Bool {
         let (known, free) = lock.withLock { () -> (Bool, Bool) in
             guard vms[vm] != nil, !isErased else { return (false, false) }
-            guard links.count < limits.allConnections, links.values.filter({ $0.vm == vm }).count < limits.connections else { return (true, false) }
+            let others = links.values.filter { !$0.isAgent }
+            guard others.count < limits.allConnections, others.filter({ $0.vm == vm }).count < limits.connections else { return (true, false) }
             links[ObjectIdentifier(link)] = Link(connection: link, vm: vm)
             return (true, true)
         }
@@ -259,6 +356,49 @@ final class Guests {
     }
     func changes(of vm: String) -> Int { lock.withLock { records[vm]?.changes ?? 0 } }
 
+    /// The SSH keys that a VM may use.
+    func keys(of vm: String) -> [KeyPermission] { lock.withLock { isErased ? [] : vms[vm]?.keys ?? [] } }
+    /// What allows a VM this very key, and the number of its changes. Nil when nothing does. In the same step it notes on
+    /// the connection that it is to sign with that, until `answered`, so that a revoke from here on ends it.
+    func findKey(_ publicKey: Data, of vm: String, on link: Connection) -> (line: KeyPermission, change: Int)? {
+        lock.withLock { () -> (KeyPermission, Int)? in
+            let id = ObjectIdentifier(link)
+            guard !isErased, links[id]?.isEnded != true, let line = vms[vm]?.keys.first(where: { $0.key == publicKey }) else { return nil }
+            links[id]?.key = publicKey
+            return (line, records[vm]?.changes ?? 0)
+        }
+    }
+    /// The last look before a signature goes out, as `still` is for values.
+    func still(_ line: KeyPermission, of vm: String, on link: Connection) -> Bool {
+        lock.withLock { !isErased && links[ObjectIdentifier(link)]?.isEnded != true && vms[vm]?.keys.contains { $0.covers(line) } == true }
+    }
+    /// The number of a VM's changes now, if what allowed it a key still does.
+    func change(of vm: String, with line: KeyPermission) -> Int? {
+        lock.withLock { !isErased && vms[vm]?.keys.contains { $0.covers(line) } == true ? records[vm]?.changes ?? 0 : nil }
+    }
+    /// An agent's answer is out, or can't go out.
+    func answered(_ link: Connection) { lock.withLock { links[ObjectIdentifier(link)]?.key = nil } }
+
+    /// Counts a message to a VM's agent, and waits until it may be answered. False when its connection ended by then.
+    func waitForTurn(_ vm: String, on link: Connection) -> Bool {
+        let wait = lock.withLock { () -> Double in
+            let now = uptime()
+            var r = record(vm)
+            r.agentTokens = min(limits.agentBurst, r.agentTokens + (now - r.agentCounted) * limits.agentRate) - 1
+            r.agentCounted = now
+            records[vm] = r
+            return -r.agentTokens / limits.agentRate
+        }
+        guard wait > 0 else { return true }
+        count(vm, "slowed", "too many messages to its agent")
+        let until = uptime() + wait
+        while uptime() < until {
+            if link.isHungUp { return false }
+            usleep(UInt32(max(0.001, min(0.1, until - uptime())) * 1e6))
+        }
+        return true
+    }
+
     /// Counts a request. False when there were too many.
     func mayAsk(_ vm: String) -> Bool {
         lock.withLock {
@@ -272,7 +412,7 @@ final class Guests {
             return may
         }
     }
-    private func record(_ vm: String) -> Record { records[vm] ?? Record(tokens: limits.burst, counted: uptime()) }
+    private func record(_ vm: String) -> Record { records[vm] ?? Record(tokens: limits.burst, counted: uptime(), agentTokens: limits.agentBurst, agentCounted: uptime()) }
 
     /// `new`: it asks for something that the VM isn't allowed by name. That has to pass both pauses.
     func isPaused(_ vm: String, new: Bool) -> Bool {
@@ -341,40 +481,70 @@ final class Guests {
         try lock.withLock { guard Set(vms[vm]?.asks.map(\.space) ?? []).union(spaces).count <= limits.spaces else { throw tooMany } }
     }
     private var tooMany: WardError { WardError("A VM may ask from \(limits.spaces) spaces at most.") }
+    /// Adds SSH keys after those that are there. One that it has keeps its place.
+    func add(_ new: [KeyPermission], to vm: String, since revokes: Int) throws {
+        try add(to: vm, .keys, since: revokes) { mine in
+            for k in new {
+                if let i = mine.keys.firstIndex(where: { $0.key == k.key }) { mine.keys[i] = k } else { mine.keys.append(k) }
+            }
+            guard mine.keys.count <= limits.keys else { throw tooManyKeys }
+        }
+    }
+    /// Before the person is asked.
+    func checkRoom(forKeys keys: [Data], of vm: String) throws {
+        try lock.withLock { guard Set(vms[vm]?.keys.map(\.key) ?? []).union(keys).count <= limits.keys else { throw tooManyKeys } }
+    }
+    private var tooManyKeys: WardError { WardError("A VM may use \(limits.keys) SSH keys at most.") }
 
     private func add(to vm: String, _ what: What, since revokes: Int, _ change: (inout VM) throws -> Void) throws {
         try lock.withLock {
             try check(vm)
             var r = record(vm)
             guard r.allowing[what]?.revokes == revokes else { throw Self.revoked(vm) }
-            var next = vms, mine = vms[vm] ?? VM(), made: SocketServer?
+            var next = vms, mine = vms[vm] ?? VM(), made: [SocketServer] = []
             try change(&mine)
-            if mine.server == nil { made = try listen(vm); (mine.server, mine.problem) = (made, nil) }
-            next[vm] = mine
-            do { try save(next) } catch { made?.stop(); throw error }
+            do {
+                // What is allowed needs its socket. One that it had trouble with before is only tried again.
+                if mine.server == nil {
+                    do { let s = try listen(vm); made.append(s); (mine.server, mine.problem) = (s, nil) }
+                    catch { guard what == .keys else { throw error }; mine.problem = error.localizedDescription }
+                }
+                if mine.agent == nil, !mine.keys.isEmpty {
+                    do { let a = try listenAgent(vm); made.append(a.server); (mine.agent, mine.agentProblem) = (a, nil) }
+                    catch { guard what != .keys else { throw error }; mine.agentProblem = error.localizedDescription }
+                }
+                next[vm] = mine
+                try save(next)
+            } catch { made.forEach { $0.stop() }; throw error }
             r.changes += 1
             (r.known, r.new) = (Pause(), Pause())
             (records[vm], vms) = (r, next)
+            lock.broadcast()
         }
     }
 
     /// What a revoke took. `cut` are the names that were being asked for on connections that it ended.
-    struct Revoked { var permissions: [Permission] = [], asks: [Asking] = [], left: [Permission] = [], all = false, wasWaiting = false, cut: Set<String> = [], problem: String? }
+    struct Revoked { var permissions: [Permission] = [], asks: [Asking] = [], keys: [KeyPermission] = [], left: [Permission] = [], keysLeft: [KeyPermission] = [], all = false, wasWaiting = false, cut: Set<String> = [], problem: String? }
 
     /// Takes names away, or all of a VM. When this returns, nothing more of their values goes out, also where
     /// the VM only asked for them. Gives back what was taken, which may be none, and why the file could not be
     /// written. Nil when there is no such VM, and none is being allowed.
     func revoke(_ names: [String]?, of vm: String) -> Revoked? {
-        revoke(vm, names == nil ? [.names, .spaces] : [.names], permissions: { names?.contains($0.name) ?? true }, asks: { _ in names == nil }) { link in
+        revoke(vm, names == nil ? [.names, .spaces, .keys] : [.names], permissions: { names?.contains($0.name) ?? true }, asks: { _ in names == nil }, keys: { _ in names == nil }) { link, _ in
             names.map { !link.names.isDisjoint(with: $0) } ?? true
         }
     }
     /// Takes away asking from these spaces, by their ids. Nothing more goes out of what was asked for, from
     /// whichever space: which one a connection is for isn't known here.
     func revoke(spaces: Set<String>, of vm: String) -> Revoked? {
-        revoke(vm, [.spaces], permissions: { _ in false }, asks: { spaces.contains($0.space) }, links: \.isNew)
+        revoke(vm, [.spaces], permissions: { _ in false }, asks: { spaces.contains($0.space) }, keys: { _ in false }) { link, _ in link.isNew }
     }
-    private func revoke(_ vm: String, _ what: [What], permissions: (Permission) -> Bool, asks: (Asking) -> Bool, links ends: (Link) -> Bool) -> Revoked? {
+    /// Takes away the SSH keys that `those` says so of. When this returns, no further signature with one goes out.
+    func revoke(keys those: (KeyPermission) -> Bool, of vm: String) -> Revoked? {
+        revoke(vm, [.keys], permissions: { _ in false }, asks: { _ in false }, keys: those) { link, gone in link.key.map { k in gone.contains { $0.key == k } } ?? false }
+    }
+    private func revoke(_ vm: String, _ what: [What], permissions: (Permission) -> Bool, asks: (Asking) -> Bool, keys: (KeyPermission) -> Bool,
+                        links ends: (Link, _ gone: [KeyPermission]) -> Bool) -> Revoked? {
         lock.withLock { () -> Revoked? in
             var out = Revoked(wasWaiting: what.contains { (records[vm]?.allowing[$0]?.waiting ?? 0) > 0 })
             guard vms[vm] != nil || out.wasWaiting else { return nil }
@@ -383,18 +553,21 @@ final class Guests {
             for w in what { r.allowing[w, default: Allowing()].revokes += 1 }
             records[vm] = r
             guard var mine = vms[vm] else { out.all = true; return out }
-            (out.permissions, out.asks) = (mine.permissions.filter(permissions), mine.asks.filter(asks))
+            (out.permissions, out.asks, out.keys) = (mine.permissions.filter(permissions), mine.asks.filter(asks), mine.keys.filter(keys))
             mine.permissions.removeAll(where: permissions)
             mine.asks.removeAll(where: asks)
-            (out.left, out.all) = (mine.permissions, mine.isEmpty)
-            for (id, l) in links where l.vm == vm && (out.all || ends(l)) {
+            mine.keys.removeAll { k in out.keys.contains(k) }
+            (out.left, out.keysLeft, out.all) = (mine.permissions, mine.keys, mine.isEmpty)
+            for (id, l) in links where l.vm == vm && (out.all || (l.isAgent && mine.keys.isEmpty) || ends(l, out.keys)) {
                 links[id]!.isEnded = true
                 l.connection.shutDown()
                 out.cut.formUnion(l.names)
             }
             if out.all { mine.server?.stop() }
+            if mine.keys.isEmpty { mine.agent?.server.stop(); (mine.agent, mine.agentProblem) = (nil, nil) }
             vms[vm] = out.all ? nil : mine
-            do { if !out.permissions.isEmpty || !out.asks.isEmpty { try save(vms) } } catch { out.problem = error.localizedDescription }
+            lock.broadcast()
+            do { if !out.permissions.isEmpty || !out.asks.isEmpty || !out.keys.isEmpty { try save(vms) } } catch { out.problem = error.localizedDescription }
             return out
         }
     }
@@ -404,14 +577,17 @@ final class Guests {
         lock.withLock {
             isErased = true
             for id in links.keys { links[id]!.isEnded = true; links[id]!.connection.shutDown() }
-            vms.values.forEach { $0.server?.stop() }
+            vms.values.forEach { $0.server?.stop(); $0.agent?.server.stop() }
             vms = [:]
+            lock.broadcast()
         }
     }
 
     // MARK: telling
 
-    struct Listed { let name, socket: String, problem: String?, paused, newPaused: Double?, change: Int, permissions: [Permission], asks: [Asking] }
+    struct Listed { let name, socket: String, problem: String?, paused, newPaused: Double?, change: Int, permissions: [Permission], asks: [Asking]
+        /// Its agent's socket, where it may use a key.
+        let agentSocket, agentProblem: String?, keys: [KeyPermission] }
     var all: [Listed] {
         lock.withLock {
             let now = uptime()
@@ -419,7 +595,8 @@ final class Guests {
                 let r = records[name]
                 func left(_ p: Pause?) -> Double? { p.flatMap { $0.until > now ? $0.until - now : nil } }
                 return Listed(name: name, socket: home.guestSocket(name), problem: vm.problem, paused: left(r?.known), newPaused: left(r?.new), change: r?.changes ?? 0,
-                              permissions: vm.permissions, asks: vm.asks)
+                              permissions: vm.permissions, asks: vm.asks,
+                              agentSocket: vm.keys.isEmpty ? nil : home.guestAgentSocket(name), agentProblem: vm.agentProblem, keys: vm.keys)
             }
         }
     }
@@ -534,5 +711,41 @@ enum GuestProtocol {
                 }
             }
         }
+    }
+}
+
+/// What a VM's agent speaks: the SSH agent's protocol, of which it lists and signs with the keys that this VM is
+/// allowed (`AgentProtocol` is the Mac's own). Too much makes the VM wait and never fails it, as ssh can't tell
+/// a failure from having no keys, and tries the next one.
+enum GuestAgent {
+    static func serve(_ link: Connection, _ vm: String, _ broker: Broker) {
+        let guests = broker.guests, limits = broker.guestLimits
+        var known: Caller?
+        while let message = link.message(limit: AgentProtocol.limit, within: limits.request, idle: { guests.agentIdle(vm) }) {
+            // Before it is looked at, so that what was revoked meanwhile counts.
+            guard guests.waitForTurn(vm, on: link) else { return }
+            let caller = known ?? Caller(pid: link.peer, command: plain(link.peerProgram, max: 60), agent: Guests.who(vm))
+            known = caller
+            let isOut = link.send(answer(message, vm, broker, caller, on: link), within: limits.reply)
+            guests.answered(link)
+            guard isOut else { return }
+        }
+    }
+
+    private static func answer(_ message: Data, _ vm: String, _ broker: Broker, _ caller: Caller, on link: Connection) -> Data {
+        var r = WireReader(message), w = WireWriter()
+        do {
+            switch try r.byte() {
+            case 11: // SSH_AGENTC_REQUEST_IDENTITIES
+                guard r.isEmpty else { return AgentProtocol.failure }
+                return AgentProtocol.list(broker.sshKeys(ofVM: vm))
+            case 13: // SSH_AGENTC_SIGN_REQUEST
+                let key = try r.string(), data = try r.string(), flags = try r.uint32()
+                guard r.isEmpty else { return AgentProtocol.failure }
+                w.byte(14); w.string(try broker.sign(data, with: key, flags: flags, ofVM: vm, on: link, for: caller))
+                return w.data
+            default: return AgentProtocol.failure
+            }
+        } catch { return AgentProtocol.failure }
     }
 }

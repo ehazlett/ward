@@ -85,6 +85,31 @@ struct SSHKey {
         "SHA256:" + Data(SHA256.hash(data: publicKey)).base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
 
+    /// Whether it is, in all its bytes, the public half of a key that Ward can sign with.
+    static func isPublic(_ publicKey: Data) -> Bool {
+        var r = WireReader(publicKey), w = WireWriter()
+        guard let type = try? r.text() else { return false }
+        w.string(type)
+        switch type {
+        case "ssh-ed25519":
+            guard let pub = try? r.string(), pub.count == 32 else { return false }
+            w.string(pub)
+        case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+            guard let curve = try? r.text(), curve == type.suffix(8), let point = try? r.string() else { return false }
+            switch curve {
+            case "nistp256": guard (try? P256.Signing.PublicKey(x963Representation: point)) != nil else { return false }
+            case "nistp384": guard (try? P384.Signing.PublicKey(x963Representation: point)) != nil else { return false }
+            default: guard (try? P521.Signing.PublicKey(x963Representation: point)) != nil else { return false }
+            }
+            w.string(curve); w.string(point)
+        case "ssh-rsa":
+            guard let e = try? r.mpint(), let n = try? r.mpint(), !e.isEmpty, (256...2048).contains(n.count) else { return false }
+            w.mpint(e); w.mpint(n)
+        default: return false
+        }
+        return w.data == publicKey
+    }
+
     static func type(of publicKey: Data) -> String {
         var r = WireReader(publicKey)
         return (try? r.text()) ?? "unknown"

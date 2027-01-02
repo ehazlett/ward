@@ -304,7 +304,7 @@ final class GuestTests: XCTestCase {
         let before = try state()
         var tries: [Data] = []
         for v in ["status", "pending", "watch", "unlock", "lock", "approve", "deny", "list", "addKey", "setVariables", "variables", "show", "showNamed", "update", "move", "rename", "remove", "log", "sync",
-                  "startSync", "removeMac", "phone", "unpair", "testPush", "guests", "allowGuest", "revokeGuest", "allowSpaces", "revokeSpaces"] {
+                  "startSync", "removeMac", "phone", "unpair", "testPush", "guests", "allowGuest", "revokeGuest", "allowSpaces", "revokeSpaces", "allowKeys", "revokeKeys"] {
             var q = Request(try XCTUnwrap(Request.Verb(rawValue: v)))
             (q.name, q.names, q.vm, q.values, q.keep) = ("A", ["A"], "dev", ["A": "x"], true)
             if v == "phone" { continue }

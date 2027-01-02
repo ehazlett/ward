@@ -41,7 +41,7 @@ public enum Phone {
         /// both its values, and `Hold.who`. Without it a VM's read is given only once, and letting a VM read is
         /// neither shown nor can be answered. 2: also, it shows the whole of `Pending.purpose`, uncut, at every text
         /// size, before it lets the person say yes. Without it a request for several variables by name, a VM's
-        /// for something that it isn't allowed by name, and letting a VM ask from a space are neither shown nor can be
+        /// for something that it isn't allowed by name, and letting a VM ask from a space or use SSH keys are neither shown nor can be
         /// answered.
         public var terms: Int?
         public init(_ kind: Kind) { self.kind = kind }

@@ -114,6 +114,7 @@ struct Keyring: Codable, Equatable {
         switch thing {
         case .key(let space, let id): return !keys(id, space).isEmpty
         case .variable(let space, let set, let name), .guest(_, _, let space, let set, let name): return variables(in: set, space: space).contains(name)
+        case .guestKey(_, _, let space, let key): return sshKey(key, space: space) != nil
         }
     }
     /// Whether it is there and doesn't ask every time, which it does if any version has it do so.
@@ -122,7 +123,18 @@ struct Keyring: Codable, Equatable {
         switch thing {
         case .key(let space, let id): return !keys(id, space).contains(where: asks)
         case .variable(let space, let set, let name), .guest(_, _, let space, let set, let name): return !asks(name, in: set, space: space)
+        case .guestKey(_, _, let space, let key): return sshKey(key, space: space)?.asks == false
         }
+    }
+    /// The SSH key of a space with this public half. It can be there under several names: the first counts, and it
+    /// asks every time if any of them does.
+    func sshKey(_ publicKey: Data, space: String) -> (item: Item, asks: Bool)? {
+        let same = items.filter { $0.kind == .ssh && $0.space == space && $0.publicKey == publicKey }
+        return same.first.map { ($0, same.contains(where: asks)) }
+    }
+    /// All names it has there, those in versions not combined yet included.
+    func names(ofKey publicKey: Data, space: String) -> Set<String> {
+        Set(items.filter { $0.kind == .ssh && $0.space == space && $0.publicKey == publicKey }.flatMap { versions(of: $0.id) }.map(\.item.name))
     }
     /// The set that a variable of a space is taken from where none was said, or that there is no telling.
     enum Place: Equatable { case none, set(String), ambiguous }
@@ -239,6 +251,10 @@ enum Crypto {
     /// Of three parts, so it is never that of a permission.
     private static func guestText(_ a: Asking, _ vm: String) throws -> Data { try JSONEncoder.stable.encode([vm, a.space, "asks"]) }
 
+    /// The same for an SSH key. Of four parts, so it is never that of a variable or a space.
+    static func guestTag(_ k: KeyPermission, vm: String, key: SymmetricKey) throws -> Data { try guestTag(guestText(k, vm), key) }
+    private static func guestText(_ k: KeyPermission, _ vm: String) throws -> Data { try JSONEncoder.stable.encode([vm, k.space, k.key.base64EncodedString(), k.always ? "ssh always" : "ssh holds"]) }
+
     /// Whether a permission is genuine, by the keys of its space at hand: the present one, and others it had
     /// (`SPACE#NAME`). Nil without the present one, and where it had another that none of these opens: that
     /// may be the one it was made with.
@@ -247,6 +263,9 @@ enum Crypto {
     }
     static func isGenuine(_ a: Asking, vm: String, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
         (try? guestText(a, vm)).flatMap { isGenuine(a.tag, of: $0, in: space, keys) }
+    }
+    static func isGenuine(_ k: KeyPermission, vm: String, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
+        (try? guestText(k, vm)).flatMap { isGenuine(k.tag, of: $0, in: space, keys) }
     }
     private static func isGenuine(_ tag: Data, of text: Data, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
         guard let now = keys[space.id] else { return nil }

@@ -9,14 +9,20 @@ enum Thing: Hashable {
     /// A variable for one VM, and not for this Mac's own programs. `change` is the VM's number of changes
     /// when it was asked for (`Guests`), so that none from before an `allow` or a `revoke` is for a later read.
     case guest(vm: String, change: Int, space: String, set: String, name: String)
+    /// An SSH key for one VM, by its public half: a rename leaves it, and another key of that name is another thing.
+    case guestKey(vm: String, change: Int, space: String, key: Data)
 
     /// The space's id.
     var space: String {
-        switch self { case .key(let s, _), .variable(let s, _, _), .guest(_, _, let s, _, _): s }
+        switch self { case .key(let s, _), .variable(let s, _, _), .guest(_, _, let s, _, _), .guestKey(_, _, let s, _): s }
     }
     /// Whose it is, where it is a VM's.
-    var guest: (vm: String, change: Int, name: String)? { if case .guest(let vm, let change, _, _, let name) = self { (vm, change, name) } else { nil } }
-    func isOf(vm: String) -> Bool { if case .guest(vm, _, _, _, _) = self { true } else { false } }
+    var guest: (vm: String, change: Int)? {
+        switch self { case .guest(let vm, let change, _, _, _), .guestKey(let vm, let change, _, _): (vm, change); default: nil }
+    }
+    /// The variable's name, where it is a VM's. A key can have the same name, and is never meant by it.
+    var guestVariable: String? { if case .guest(_, _, _, _, let name) = self { name } else { nil } }
+    func isOf(vm: String) -> Bool { guest?.vm == vm }
 }
 
 /// The approvals that last. Each lets one thing be used without asking until its time, while the rest

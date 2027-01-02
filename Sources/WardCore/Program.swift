@@ -109,7 +109,9 @@ public enum Ward {
         while whenReady, !home.exists { sleep(2) } // Started at login before `ward init`.
         shield()
         umask(0o077)
+        let files = allowFiles()
         let broker = try Broker(home: home, approver: parts().0, options: options, cloud: ICloud.shared)
+        if let files { broker.say(files) }
         let control = try SocketServer(path: home.controlSocket) { Control.serve($0, broker) }
         let agent = try SocketServer(path: home.agentSocket) { AgentProtocol.serve($0, broker) }
         broker.guests.start() // After those, whose paths are then known to be Ward's own.
@@ -241,6 +243,17 @@ public enum Ward {
     private static func removeService() throws {
         _ = try Tool.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"], timeout: 15)
         try? FileManager.default.removeItem(at: plist)
+    }
+
+    /// Makes room for the connections of all VMs at their limits beside the Mac's own: a launched process may have
+    /// 256 files. Gives back what went wrong, which stops nothing.
+    private static func allowFiles() -> String? {
+        var files = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &files) == 0 else { return "The limit of open files could not be read: \(String(cString: strerror(errno)))" }
+        let most = min(4096, files.rlim_max)
+        guard files.rlim_cur < most else { return nil }
+        files.rlim_cur = most
+        return setrlimit(RLIMIT_NOFILE, &files) == 0 ? nil : "The limit of open files could not be raised: \(String(cString: strerror(errno)))"
     }
 
     /// Keeps the broker's memory from core dumps and debuggers.
