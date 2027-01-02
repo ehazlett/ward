@@ -341,7 +341,7 @@ It replaces its own file with the one from the latest release on GitHub, if that
 stop it, the client you had stays as it was. Where your user can't write, as in `/usr/local/bin`, it prints the `sudo`
 command to run instead.
 
-- Clients of Ward 1.5.0 and older have no `ward update`. Replace those by hand once, as above.
+- Clients of Ward 1.6.0 and older have no `ward update`. Replace those by hand once, as above.
 - The VM needs to reach `github.com` and where it keeps its files, `*.githubusercontent.com`, over HTTPS, and needs the
   usual certificates (the `ca-certificates` package). Your Mac isn't involved.
 - Behind a proxy, set `HTTPS_PROXY`. `sudo` drops it unless told otherwise, so the command that Ward prints has
