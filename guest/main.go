@@ -34,6 +34,7 @@ const usage = `Read variables from Ward on the Mac that this VM runs on.
 Usage:
   ward get NAME...   Print variables. Ward may ask the person on the Mac first, once for all of them
   ward ls            List the names of the variables that this VM may ask for
+  ward update        Update this client to the latest release
   ward version       Print the version
   ward help          Show this
 
@@ -304,6 +305,12 @@ func run(args []string, out, errs io.Writer, wait time.Duration) int {
 			return done("", err)
 		}
 		return done(strings.Join(names, "\n")+"\n", err)
+	case verb == "update" && len(args) == 1:
+		u, err := newUpdater()
+		if err != nil {
+			return done("", err)
+		}
+		return done(u.update())
 	case len(args) == 1 && (verb == "version" || verb == "--version"):
 		fmt.Fprintf(out, "ward %s\n", version)
 		return 0
