@@ -41,8 +41,10 @@ Sync and backup:
 
 Virtual machines:
   guest allow VM NAME... Let a VM read variables, asking you (--always to be asked each time)
-  guest ls               Show VMs and what they may read
-  guest revoke VM [NAME] Take that back, for some variables or the whole VM
+  guest allow VM --space SPACE
+                         Let a VM list and ask for anything in a space (repeat --space for more)
+  guest ls               Show VMs, what they may read and where they may ask
+  guest revoke VM [NAME] Take that back, for some variables or the whole VM (--space to end asking)
 
 Phones:
   mobile                 Connect a phone app (run over SSH by the app)
@@ -80,6 +82,8 @@ func fail(_ text: String, _ code: Int32 = 1) -> Never {
 /// The arguments: words, and the options each command says it takes.
 struct Arguments {
     var words: [String] = [], options: [String: String] = [:], flags: Set<String> = [], command: [String]?
+    /// Every space named, in order and once each.
+    var places: [String] = []
 
     init(_ args: [String]) {
         var rest = args[...]
@@ -89,8 +93,11 @@ struct Arguments {
             case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay", "--as":
                 guard let v = rest.popFirst() else { fail("\(a) needs a value.", 2) }
                 options[a] = v
+                if a == "--space", !places.contains(v) { places.append(v) }
             case "-h": flags.insert("--help")
-            case "--global", "--always", "--no-always", "--no-prompt", "--from-copy", "--keep", "--erase", "--when-ready", "--use-unlock", "--json", "--icloud", "--help", "--version": flags.insert(a)
+            case "--global", "--always", "--no-always", "--no-prompt", "--from-copy", "--keep", "--erase", "--when-ready", "--use-unlock", "--json", "--icloud", "--help", "--version":
+                flags.insert(a)
+                if a == "--global", !places.contains(Space.global) { places.append(Space.global) }
             case let a where a.hasPrefix("-") && a.count > 1: fail("There is no option \(a). See: ward help", 2)
             default: words.append(a)
             }
@@ -116,6 +123,9 @@ func hidden(_ prompt: String) -> String {
 }
 
 func time(_ s: Double) -> String { s >= 3600 ? "\(Int(s) / 3600)h \(Int(s) % 3600 / 60)m" : s >= 60 ? "\(Int(s) / 60)m" : "\(Int(s))s" }
+
+/// A name as it can be typed in a shell.
+func typed(_ name: String) -> String { name.range(of: "^[A-Za-z0-9._@/-]+$", options: .regularExpression) != nil ? name : "'" + name.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 func printJSON(_ value: some Encodable) throws {
     let e = JSONEncoder()
@@ -267,7 +277,22 @@ func main() throws {
         let vm = args.words.count > 2 ? args.words[2] : nil, names = Array(args.words.dropFirst(3))
         switch args.words.dropFirst().first {
         case "allow":
-            guard let vm, !names.isEmpty else { fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN", 2) }
+            guard let vm, !names.isEmpty || !args.places.isEmpty else {
+                fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN\nOr where it may ask for anything, as in: ward guest allow dev --space web", 2)
+            }
+            guard !names.isEmpty else {
+                guard !args.flags.contains("--always"), args.options["--set"] == nil else { fail("--always and --set are for variables by name, as in: ward guest allow dev API_TOKEN --always", 2) }
+                let r = try ask(.allowSpaces) { ($0.vm, $0.names) = (vm, args.places) }, g = r.guests![0]
+                print("""
+                VM \(vm) may list the variables in these spaces and ask for any, until you revoke it: \((g.spaces ?? []).map(\.space).joined(separator: ", "))
+                It looks for a name in that order. It gets no value without a yes from you.
+                Its socket is \(g.socket)
+                Bring that into the VM as /run/host/ward.sock, or set WARD_SOCKET there to where it is. Then, in the VM: ward ls
+                """)
+                for n in r.notes ?? [] { print(n) }
+                break
+            }
+            guard args.places.count < 2 else { fail("Variables by name come from one space. Give one, or leave the names out to let the VM ask for anything in them.", 2) }
             let always = args.flags.contains("--always"), g = try ask(.allowGuest) { ($0.vm, $0.names, $0.always) = (vm, names, always) }.guests![0]
             let strict = names.filter { n in g.permissions.contains { $0.name == n && $0.asks } }
             let asks = always ? "Each read asks you."
@@ -281,8 +306,16 @@ func main() throws {
             """)
         case "revoke":
             guard let vm else { fail("Say which VM, as in: ward guest revoke dev", 2) }
-            _ = try ask(.revokeGuest) { ($0.vm, $0.names) = (vm, names.isEmpty ? nil : names) }
+            if names.isEmpty, !args.places.isEmpty {
+                guard args.options["--set"] == nil else { fail("Asking is by space, so leave out --set. For a variable, give its name: ward guest revoke dev API_TOKEN", 2) }
+                let r = try ask(.revokeSpaces) { ($0.vm, $0.names) = (vm, args.places) }
+                print("VM \(vm) may no longer ask from \(args.places.joined(separator: ", ")).")
+                for n in r.notes ?? [] { print(n) }
+                break
+            }
+            let r = try ask(.revokeGuest) { ($0.vm, $0.names) = (vm, names.isEmpty ? nil : names) }
             print(names.isEmpty ? "VM \(vm) may read nothing any more." : "VM \(vm) may no longer read \(names.joined(separator: ", ")).")
+            for n in r.notes ?? [] { print(n) }
         case "ls":
             let r = try ask(.guests), guests = r.guests!
             if args.flags.contains("--json") {
@@ -295,11 +328,18 @@ func main() throws {
                 print("\(g.name)  \(g.socket)")
                 if let p = g.problem { print("  no socket: \(p)") }
                 if let s = g.paused { print("  paused, \(time(s)) left: nobody said yes to its last requests") }
+                if let s = g.newPaused { print("  paused for what it is not allowed by name, \(time(s)) left") }
                 let wide = g.permissions.map(\.name.count).max() ?? 0
                 for p in g.permissions {
                     let asks = p.seconds.map { "approved, \(time($0)) left" } ?? (p.always ? "always asks" : p.asks ? "always asks, as its set does" : "asks")
                     print("  \(p.name.padding(toLength: max(wide, p.name.count), withPad: " ", startingAt: 0))  \(p.space)/\(p.set)  \(asks)  \(p.state.rawValue)")
                 }
+                for s in g.spaces ?? [] {
+                    print("  may ask from \(s.space)  \(s.state.rawValue)")
+                    if s.state == .allowAgain { print("    another Mac made a space \(s.space) too: ward guest allow \(g.name) --space \(typed(s.space))") }
+                    if let long = s.tooLong { print("    too long to ask for: \(long.joined(separator: ", "))") }
+                }
+                for h in g.approved ?? [] { print("  asked for \(h.what)  approved, \(time(h.seconds)) left") }
             }
         default: fail("It is ward guest allow, ls or revoke.", 2)
         }

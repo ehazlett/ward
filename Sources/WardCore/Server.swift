@@ -229,7 +229,7 @@ enum AgentProtocol {
 
 /// What the ward command, Herdr and a phone say to the broker, as JSON.
 public struct Request: Codable {
-    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, showNamed, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest }
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, showNamed, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest, allowSpaces, revokeSpaces }
     public var verb: Verb
     /// A key's or a variable's name.
     public var name: String?
@@ -257,6 +257,8 @@ public struct Request: Codable {
     /// For removeMac: whether it keeps its keys.
     public var keep: Bool?
     /// For allowGuest and revokeGuest: the VM's name. `names` are the variables, or none for all it has.
+    /// For allowSpaces and revokeSpaces, `names` are the spaces that it may ask from, in order. They have verbs of their
+    /// own, as a Ward that doesn't know them would take a VM's all for a revoke without variables.
     public var vm: String?
     public var phone: Phone.Ask?
     public init(_ verb: Verb) { self.verb = verb }
@@ -280,7 +282,9 @@ public struct Reply: Codable {
     /// A VM, and the variables it may read.
     public struct Guest: Codable {
         /// Whether what allows it is as the person approved it. "not checked" while its space is locked.
-        public enum State: String, Codable { case ok, notChecked = "not checked", notGenuine = "not genuine", missing }
+        public enum State: String, Codable { case ok, notChecked = "not checked", notGenuine = "not genuine", missing
+            /// Of a space: another Mac made a second one of that name, which the VM may not ask from yet.
+            case allowAgain = "allow again" }
         public struct Permission: Codable { public var name: String; public var space: String; public var set: String
             /// Whether it was allowed with --always, and whether each read asks, as its set can have it do too.
             public var always: Bool; public var asks: Bool
@@ -294,10 +298,22 @@ public struct Reply: Codable {
         /// For how long its requests are refused.
         public var paused: Double?
         public var permissions: [Permission]
+        /// The same for what it isn't allowed by name, which can be longer.
+        public var newPaused: Double?
+        /// A space that it may list and ask from, by name, or by id for one that is gone.
+        public struct Asks: Codable { public var space: String; public var state: State
+            /// Variables whose prompt would be too long to show, so they can't be asked for.
+            public var tooLong: [String]? }
+        /// In the order in which they are looked in. Nil when it may not ask.
+        public var spaces: [Asks]?
+        /// What it asked for and may still read without asking, other than what it is allowed by name.
+        public var approved: [Hold]?
     }
     public var guests: [Guest]?
     /// What was wrong with the file of them.
     public var problems: [String]?
+    /// What the person should know of what was done, a line each.
+    public var notes: [String]?
     /// `problems` is why the other Macs may not know yet.
     public struct Removed: Codable { public var mac: String; public var own: Bool; public var problems: [String] }
     public var removed: Removed?
@@ -440,7 +456,12 @@ enum Control {
             guard let vm = q.vm else { throw WardError("The VM's name is missing.") }
             try broker.allowGuest(vm, q.names ?? [], in: q.set, of: places(), always: q.always ?? false, for: caller)
             r.guests = broker.guestList.filter { $0.name == vm }
-        case .revokeGuest: try broker.revokeGuest(q.vm ?? "", q.names, for: caller)
+        case .revokeGuest: r.notes = try broker.revokeGuest(q.vm ?? "", q.names, for: caller)
+        case .allowSpaces:
+            guard let vm = q.vm else { throw WardError("The VM's name is missing.") }
+            r.notes = try broker.allowSpaces(vm, q.names ?? [], for: caller)
+            r.guests = broker.guestList.filter { $0.name == vm }
+        case .revokeSpaces: r.notes = try broker.revokeSpaces(q.vm ?? "", q.names ?? [], for: caller)
         case .log: r.log = broker.log(last: Int(q.seconds ?? 20))
         }
         return r

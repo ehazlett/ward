@@ -124,6 +124,20 @@ struct Keyring: Codable, Equatable {
         case .variable(let space, let set, let name), .guest(_, _, let space, let set, let name): return !asks(name, in: set, space: space)
         }
     }
+    /// The set that a variable of a space is taken from where none was said, or that there is no telling.
+    enum Place: Equatable { case none, set(String), ambiguous }
+    /// The default one counts first, else one that every stored value of it is in. Versions not combined yet
+    /// count, and have to agree.
+    func place(of variable: String, space: String) -> Place {
+        let all = records(space), with = all.filter { $0.variables.contains(variable) }
+        guard let first = with.first else { return .none }
+        func has(_ i: Item, _ set: String) -> Bool { i.variables.contains(variable) && i.sets(of: variable).contains(set) }
+        let ids = Set(with.filter { has($0, "default") }.map(\.id))
+        if !ids.isEmpty, all.allSatisfy({ !ids.contains($0.id) || has($0, "default") }) { return .set("default") }
+        return first.sets(of: variable).first { set in with.allSatisfy { has($0, set) } }.map { .set($0) } ?? .ambiguous
+    }
+    /// The names of all variables in a space.
+    func variables(space: String) -> Set<String> { records(space).reduce(into: []) { $0.formUnion($1.variables) } }
     private func keys(_ id: String, _ space: String) -> [Item] { (items + (sync?.others.map(\.item) ?? [])).filter { $0.kind == .ssh && $0.id == id && $0.space == space } }
     var shares: Bool { items.contains { $0.also != nil } || sync?.others.contains { $0.item.also != nil } == true }
 }
@@ -216,19 +230,28 @@ enum Crypto {
     }
 
     /// Proves that someone who could open the space let a VM read a variable, and how.
-    static func guestTag(_ p: Permission, vm: String, key: SymmetricKey) throws -> Data {
-        Data(HMAC<SHA256>.authenticationCode(for: try guestText(p, vm), using: guestKey(key)))
-    }
+    static func guestTag(_ p: Permission, vm: String, key: SymmetricKey) throws -> Data { try guestTag(guestText(p, vm), key) }
+    /// The same for a space that a VM may ask from.
+    static func guestTag(_ a: Asking, vm: String, key: SymmetricKey) throws -> Data { try guestTag(guestText(a, vm), key) }
+    private static func guestTag(_ text: Data, _ key: SymmetricKey) -> Data { Data(HMAC<SHA256>.authenticationCode(for: text, using: guestKey(key))) }
     private static func guestKey(_ key: SymmetricKey) -> SymmetricKey { HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("ward/v1/guest".utf8), outputByteCount: 32) }
     private static func guestText(_ p: Permission, _ vm: String) throws -> Data { try JSONEncoder.stable.encode([vm, p.space, p.set, p.name, p.always ? "always" : "holds"]) }
+    /// Of three parts, so it is never that of a permission.
+    private static func guestText(_ a: Asking, _ vm: String) throws -> Data { try JSONEncoder.stable.encode([vm, a.space, "asks"]) }
 
     /// Whether a permission is genuine, by the keys of its space at hand: the present one, and others it had
     /// (`SPACE#NAME`). Nil without the present one, and where it had another that none of these opens: that
     /// may be the one it was made with.
     static func isGenuine(_ p: Permission, vm: String, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
-        guard let now = keys[space.id], let text = try? guestText(p, vm) else { return nil }
+        (try? guestText(p, vm)).flatMap { isGenuine(p.tag, of: $0, in: space, keys) }
+    }
+    static func isGenuine(_ a: Asking, vm: String, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
+        (try? guestText(a, vm)).flatMap { isGenuine(a.tag, of: $0, in: space, keys) }
+    }
+    private static func isGenuine(_ tag: Data, of text: Data, in space: Space, _ keys: [String: SymmetricKey]) -> Bool? {
+        guard let now = keys[space.id] else { return nil }
         let some = [now] + keys.filter { $0.key.hasPrefix(space.id + "#") }.values, all = some + some.flatMap { older(space, $0) }
-        if all.contains(where: { HMAC<SHA256>.isValidAuthenticationCode(p.tag, authenticating: text, using: guestKey($0)) }) { return true }
+        if all.contains(where: { HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: text, using: guestKey($0)) }) { return true }
         let known = Set(all.map { name($0, space: space.id) })
         return space.former?.keys.contains { !known.contains($0) } == true ? nil : false
     }

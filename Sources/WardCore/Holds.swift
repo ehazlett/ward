@@ -14,6 +14,8 @@ enum Thing: Hashable {
     var space: String {
         switch self { case .key(let s, _), .variable(let s, _, _), .guest(_, _, let s, _, _): s }
     }
+    /// Whose it is, where it is a VM's.
+    var guest: (vm: String, change: Int, name: String)? { if case .guest(let vm, let change, _, _, let name) = self { (vm, change, name) } else { nil } }
     func isOf(vm: String) -> Bool { if case .guest(vm, _, _, _, _) = self { true } else { false } }
 }
 

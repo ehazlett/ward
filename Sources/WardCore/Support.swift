@@ -34,6 +34,10 @@ extension JSONDecoder {
 /// Text from another program, made safe to show in a prompt or terminal: one line, no control or
 /// direction-changing characters, bounded.
 public func plain(_ text: String, max: Int = 160) -> String {
+    let s = String(oneLine(text))
+    return s.count > max ? String(s.prefix(max - 1)) + "…" : s
+}
+private func oneLine(_ text: String) -> String.UnicodeScalarView {
     var out = String.UnicodeScalarView()
     for s in text.unicodeScalars {
         switch s.properties.generalCategory {
@@ -41,14 +45,53 @@ public func plain(_ text: String, max: Int = 160) -> String {
         default: out.append(s)
         }
     }
-    let s = String(out)
-    return s.count > max ? String(s.prefix(max - 1)) + "…" : s
+    return out
 }
 
-/// The same for a command, which is shown last and in quotes: none of its own can end them.
-func quotable(_ command: String, max: Int) -> String {
-    String(plain(command, max: max).map { "\"\u{201C}\u{201D}\u{201E}\u{201F}\u{2018}\u{2019}\u{201A}\u{201B}\u{00AB}\u{00BB}\u{2033}\u{FF02}".contains($0) ? "'" : $0 })
+/// The first `max` Unicode scalars, the last of them "…" where there are more. One character can have any
+/// number of marks, so a prompt's room is counted in these.
+func cut(_ text: String, max: Int) -> String {
+    let all = text.unicodeScalars
+    return all.count > max ? String(String.UnicodeScalarView(all.prefix(max - 1))) + "…" : text
 }
+
+/// The same for a command, or what a VM says it is for, which is shown last and in quotes: nothing in it can
+/// end them, or look as if it did. So no mark is left that could change the look of what it follows, which takes
+/// some from scripts that need them. `max` is in Unicode scalars. With `tight` there is also only one of
+/// several quotes or blanks in a row: two single quotes look like a double one, and a gap can move what
+/// follows to the start of a line.
+func quotable(_ text: String, max: Int, tight: Bool = false) -> String {
+    var out = String.UnicodeScalarView()
+    for s in oneLine(text.precomposedStringWithCanonicalMapping) {
+        var s = s
+        if isQuote(s) { s = "'" }
+        switch s.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: continue
+        default: break
+        }
+        if tight {
+            // Some are drawn as nothing and are no white space: Hangul's fillers, and Braille's blank.
+            if s.properties.isWhitespace || s.properties.isDefaultIgnorableCodePoint || s == "\u{2800}" { s = " " }
+            if s == " " || s == "'", s == out.last { continue }
+        }
+        out.append(s)
+    }
+    return cut(tight ? String(out).trimmingCharacters(in: [" "]) : String(out), max: max)
+}
+
+/// Whether it is a quote or looks like one. Composed with a mark, it still does.
+private func isQuote(_ s: Unicode.Scalar) -> Bool {
+    let bare = String(s).decomposedStringWithCanonicalMapping.unicodeScalars.first ?? s
+    return bare.properties.isQuotationMark || likeQuotes.contains(bare)
+}
+/// What looks like a quote and isn't one to Unicode: like a double one, and then like a single one, as two of
+/// those look like a double one.
+private let likeQuotes: Set<Unicode.Scalar> = Set([
+    0x02BA, 0x02DD, 0x02EE, 0x02F5, 0x02F6, 0x05F2, 0x05F4, 0x1CD3, 0x2033, 0x2034, 0x2036, 0x2037, 0x2057, 0x275B, 0x275C, 0x275D, 0x275E, 0x2760, 0x276E, 0x276F,
+    0x3003, 0x1F676, 0x1F677, 0x1F678,
+    0x0060, 0x00B4, 0x02B9, 0x02BB, 0x02BC, 0x02BD, 0x02BE, 0x02BF, 0x02C8, 0x02CA, 0x02CB, 0x02F4, 0x0384, 0x055A, 0x05F3, 0x07F4, 0x07F5, 0x1FBD, 0x1FBF, 0x1FFE,
+    0x2032, 0x2035, 0xA78B, 0xA78C, 0xFF40,
+].compactMap { Unicode.Scalar($0 as UInt32) })
 
 /// Reads the SSH wire format (RFC 4251).
 struct WireReader {
