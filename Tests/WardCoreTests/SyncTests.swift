@@ -278,6 +278,8 @@ final class SyncTests: XCTestCase {
                 XCTAssertTrue(m.approver.reasons.last!.hasPrefix(once ? "use S, N, M of sylo/default just this once, for " : "open S, N, M of sylo/default to your programs for 1 hour, for "), m.approver.reasons.last!)
                 XCTAssertEqual(try read(m, "S", for: who), ["S": "b"]) // The same as by itself.
             }
+            // The next round empties iCloud: what a read still has to write would be in its way.
+            for m in [a, b] { _ = m.broker.whenSynced() }
         }
     }
 
@@ -1208,6 +1210,7 @@ final class SyncTests: XCTestCase {
             XCTAssertThrowsError(try a.broker.removeMac(nil, keep: false, for: a.who)) { XCTAssertTrue("\($0)".contains("only Mac")) }
             XCTAssertThrowsError(try a.broker.removeMac("b", keep: false, for: a.who))
             XCTAssertTrue(a.home.exists); XCTAssertEqual(try a.get(), ["A": "1", "B": "1"])
+            _ = a.broker.whenSynced() // The broker about to go may still write.
             try a.restart()
             _ = try a.broker.removeMac(nil, keep: true, for: a.who)
             XCTAssertEqual(a.broker.devices.count, 2); XCTAssertEqual(try a.get("strata"), ["S": "1"])
