@@ -43,8 +43,11 @@ Virtual machines:
   guest allow VM NAME... Let a VM read variables, asking you (--always to be asked each time)
   guest allow VM --space SPACE
                          Let a VM list and ask for anything in a space (repeat --space for more)
-  guest ls               Show VMs, what they may read and where they may ask
-  guest revoke VM [NAME] Take that back, for some variables or the whole VM (--space to end asking)
+  guest allow VM --ssh KEY
+                         Let a VM use an SSH key, asking you (repeat --ssh for more)
+  guest ls               Show VMs, what they may read or use and where they may ask
+  guest revoke VM [NAME] Take that back, for some variables or the whole VM (--space to end asking,
+                         --ssh KEY for an SSH key)
 
 Phones:
   mobile                 Connect a phone app (run over SSH by the app)
@@ -84,16 +87,19 @@ struct Arguments {
     var words: [String] = [], options: [String: String] = [:], flags: Set<String> = [], command: [String]?
     /// Every space named, in order and once each.
     var places: [String] = []
+    /// Every SSH key named with --ssh, in the same way.
+    var keys: [String] = []
 
     init(_ args: [String]) {
         var rest = args[...]
         while let a = rest.popFirst() {
             if a == "--" { command = Array(rest); break }
             switch a {
-            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay", "--as":
+            case "--space", "--set", "--file", "--for", "--unlock", "--hold", "--since", "--wait", "--from", "--to", "--rm-set", "--check", "--relay", "--as", "--ssh":
                 guard let v = rest.popFirst() else { fail("\(a) needs a value.", 2) }
                 options[a] = v
                 if a == "--space", !places.contains(v) { places.append(v) }
+                if a == "--ssh", !keys.contains(v) { keys.append(v) }
             case "-h": flags.insert("--help")
             case "--global", "--always", "--no-always", "--no-prompt", "--from-copy", "--keep", "--erase", "--when-ready", "--use-unlock", "--json", "--icloud", "--help", "--version":
                 flags.insert(a)
@@ -276,9 +282,26 @@ func main() throws {
     case "guest":
         let vm = args.words.count > 2 ? args.words[2] : nil, names = Array(args.words.dropFirst(3))
         switch args.words.dropFirst().first {
+        case "allow" where !args.keys.isEmpty:
+            guard let vm, names.isEmpty, args.options["--set"] == nil else { fail("With --ssh, give only the VM and its keys, as in: ward guest allow dev --ssh github\nVariables are allowed by themselves: ward guest allow dev API_TOKEN", 2) }
+            guard args.places.count < 2 else { fail("SSH keys come from one space. Allow them one space at a time.", 2) }
+            let always = args.flags.contains("--always"), g = try ask(.allowKeys) { ($0.vm, $0.names, $0.always) = (vm, args.keys, always) }.guests![0], list = args.keys.joined(separator: ", ")
+            let strict = args.keys.filter { n in g.keys?.contains { $0.name == n && $0.asks } == true }
+            let asks = always ? "Each signature asks you."
+                : strict.isEmpty ? "The first signature with each asks you."
+                : args.keys.allSatisfy(strict.contains) ? "Each signature asks you, as the key does."
+                : "Each signature with \(strict.joined(separator: ", ")) asks you, as the key does. For the others, the first one does."
+            print("""
+            VM \(vm) may use the SSH key\(args.keys.count == 1 ? "" : "s") \(list) until you revoke it. \(asks)
+            Its SSH agent is \(g.agentSocket ?? "not there")
+            Bring that into the VM, and set SSH_AUTH_SOCK there to where it is. Then, in the VM: ssh-add -l
+            """)
+        case "revoke" where !args.keys.isEmpty:
+            guard let vm, names.isEmpty, args.places.isEmpty, args.options["--set"] == nil else { fail("With --ssh, give only the VM and its keys, whichever space they are in, as in: ward guest revoke dev --ssh github", 2) }
+            for n in try ask(.revokeKeys, { ($0.vm, $0.names) = (vm, args.keys) }).notes ?? [] { print(n) }
         case "allow":
             guard let vm, !names.isEmpty || !args.places.isEmpty else {
-                fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN\nOr where it may ask for anything, as in: ward guest allow dev --space web", 2)
+                fail("Say which VM and what it may read, as in: ward guest allow dev API_TOKEN\nOr where it may ask for anything, as in: ward guest allow dev --space web\nOr which SSH key it may use, as in: ward guest allow dev --ssh github", 2)
             }
             guard !names.isEmpty else {
                 guard !args.flags.contains("--always"), args.options["--set"] == nil else { fail("--always and --set are for variables by name, as in: ward guest allow dev API_TOKEN --always", 2) }
@@ -327,12 +350,23 @@ func main() throws {
             for g in guests {
                 print("\(g.name)  \(g.socket)")
                 if let p = g.problem { print("  no socket: \(p)") }
+                if let s = g.agentSocket { print("  SSH agent  \(s)") }
+                if let p = g.agentProblem { print("  no SSH agent: \(p)") }
                 if let s = g.paused { print("  paused, \(time(s)) left: nobody said yes to its last requests") }
                 if let s = g.newPaused { print("  paused for what it is not allowed by name, \(time(s)) left") }
                 let wide = g.permissions.map(\.name.count).max() ?? 0
                 for p in g.permissions {
                     let asks = p.seconds.map { "approved, \(time($0)) left" } ?? (p.always ? "always asks" : p.asks ? "always asks, as its set does" : "asks")
                     print("  \(p.name.padding(toLength: max(wide, p.name.count), withPad: " ", startingAt: 0))  \(p.space)/\(p.set)  \(asks)  \(p.state.rawValue)")
+                }
+                for k in g.keys ?? [] {
+                    guard let name = k.name else {
+                        print("  SSH key \(k.fingerprint)  \(k.space)  missing")
+                        continue
+                    }
+                    let asks = k.seconds.map { "approved, \(time($0)) left" } ?? (k.always ? "always asks" : k.asks ? "always asks, as the key does" : "asks")
+                    print("  SSH key \(name)  \(k.space)  \(asks)  \(k.state.rawValue)")
+                    if k.tooLong { print("    name too long for a prompt, so it can't be used. Give it a shorter one: ward rename \(typed(name)) NEW --space \(typed(k.space))") }
                 }
                 for s in g.spaces ?? [] {
                     print("  may ask from \(s.space)  \(s.state.rawValue)")

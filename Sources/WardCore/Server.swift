@@ -76,10 +76,13 @@ final class SocketServer {
 /// One end of a socket.
 final class Connection {
     private let fd: Int32
+    /// False where the other side was gone before this began. macOS then doesn't let it be written to without a
+    /// signal, which would end Ward, though there may be something to read.
+    private let canWrite: Bool
     init(fd: Int32) {
         self.fd = fd
         var on: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        canWrite = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
     convenience init(to path: String) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -110,6 +113,7 @@ final class Connection {
         return out
     }
     @discardableResult func write(_ data: Data) -> Bool {
+        guard canWrite else { return false }
         var at = 0
         while at < data.count {
             let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + at, data.count - at) }
@@ -169,7 +173,7 @@ final class Connection {
         let until = uptime() + seconds
         var at = 0
         // MSG_DONTWAIT does not keep a send from waiting on macOS, only a recv.
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+        guard canWrite, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
         defer { _ = fcntl(fd, F_SETFL, 0) }
         while at < data.count {
             let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + at, data.count - at) }
@@ -187,10 +191,44 @@ final class Connection {
         guard let n = try? Int(r.uint32()), n > 0, n <= limit else { return nil }
         return read(n)
     }
-    @discardableResult func send(_ body: Data) -> Bool {
+    @discardableResult func send(_ body: Data) -> Bool { write(Self.framed(body)) }
+    private static func framed(_ body: Data) -> Data {
         var w = WireWriter()
         w.string(body)
-        return write(w.data)
+        return w.data
+    }
+
+    /// The same for a side that isn't trusted to go on: a message has to be there so long after its first byte.
+    /// `idle` is how long to wait for that one, and is asked again each second. Nil when it ended, or is to end.
+    func message(limit: Int, within seconds: Double, idle: () -> Double) -> Data? {
+        let from = uptime()
+        while !ready(POLLIN, until: min(from + idle(), uptime() + 1)) {
+            guard uptime() < from + idle() else { return nil }
+        }
+        let until = uptime() + seconds
+        guard let head = read(4, until: until) else { return nil }
+        var r = WireReader(head)
+        guard let n = try? Int(r.uint32()), n > 0, n <= limit else { return nil }
+        return read(n, until: until)
+    }
+    private func read(_ count: Int, until: Double) -> Data? {
+        var out = Data(count: count), at = 0
+        while at < count {
+            guard ready(POLLIN, until: until) else { return nil }
+            let n = out.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + at, count - at, MSG_DONTWAIT) }
+            if n < 0, [EAGAIN, EINTR].contains(errno) { continue }
+            if n <= 0 { return nil }
+            at += n
+        }
+        return out
+    }
+    @discardableResult func send(_ body: Data, within seconds: Double) -> Bool { write(Self.framed(body), within: seconds) }
+
+    /// Whether the other side closed it, also if there is more to read. Unlike `isOver`, one that sent its next
+    /// message early is still there.
+    var isHungUp: Bool {
+        var wait = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        return poll(&wait, 1, 0) > 0 && Int32(wait.revents) & (POLLHUP | POLLERR | POLLNVAL) != 0
     }
 }
 
@@ -212,11 +250,7 @@ enum AgentProtocol {
         var r = WireReader(message), w = WireWriter()
         do {
             switch try r.byte() {
-            case 11: // SSH_AGENTC_REQUEST_IDENTITIES
-                let keys = broker.sshKeys(for: caller)
-                w.byte(12); w.uint32(UInt32(keys.count))
-                for k in keys { w.string(k.publicKey ?? Data()); w.string(k.name) }
-                return w.data
+            case 11: return list(broker.sshKeys(for: caller)) // SSH_AGENTC_REQUEST_IDENTITIES
             case 13: // SSH_AGENTC_SIGN_REQUEST
                 let key = try r.string(), data = try r.string(), flags = try r.uint32()
                 w.byte(14); w.string(try broker.sign(data, with: key, flags: flags, for: caller))
@@ -225,11 +259,17 @@ enum AgentProtocol {
             }
         } catch { return failure }
     }
+    static func list(_ keys: [Item]) -> Data {
+        var w = WireWriter()
+        w.byte(12); w.uint32(UInt32(keys.count))
+        for k in keys { w.string(k.publicKey ?? Data()); w.string(k.name) }
+        return w.data
+    }
 }
 
 /// What the ward command, Herdr and a phone say to the broker, as JSON.
 public struct Request: Codable {
-    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, showNamed, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest, allowSpaces, revokeSpaces }
+    public enum Verb: String, Codable { case status, pending, watch, unlock, lock, approve, deny, list, addKey, setVariables, variables, show, showNamed, update, move, rename, remove, log, sync, startSync, removeMac, phone, unpair, testPush, guests, allowGuest, revokeGuest, allowSpaces, revokeSpaces, allowKeys, revokeKeys }
     public var verb: Verb
     /// A key's or a variable's name.
     public var name: String?
@@ -258,7 +298,8 @@ public struct Request: Codable {
     public var keep: Bool?
     /// For allowGuest and revokeGuest: the VM's name. `names` are the variables, or none for all it has.
     /// For allowSpaces and revokeSpaces, `names` are the spaces that it may ask from, in order. They have verbs of their
-    /// own, as a Ward that doesn't know them would take a VM's all for a revoke without variables.
+    /// own, as a Ward that doesn't know them would take a VM's all for a revoke without variables. So do allowKeys and
+    /// revokeKeys, where `names` are SSH keys, for the latter also fingerprints.
     public var vm: String?
     public var phone: Phone.Ask?
     public init(_ verb: Verb) { self.verb = verb }
@@ -308,6 +349,21 @@ public struct Reply: Codable {
         public var spaces: [Asks]?
         /// What it asked for and may still read without asking, other than what it is allowed by name.
         public var approved: [Hold]?
+        /// An SSH key that it may use.
+        public struct Key: Codable {
+            /// Nil for one that is no longer in its space.
+            public var name: String?
+            public var fingerprint: String; public var space: String
+            /// As for a variable.
+            public var always: Bool; public var asks: Bool
+            /// Its name is too long for a prompt by now, so it can't be used until it has a shorter one.
+            public var tooLong: Bool
+            public var state: State
+            public var seconds: Double? }
+        /// Where its SSH agent is, and why it has none. Both are nil where it may use no key, as `keys` is.
+        public var agentSocket: String?
+        public var agentProblem: String?
+        public var keys: [Key]?
     }
     public var guests: [Guest]?
     /// What was wrong with the file of them.
@@ -462,6 +518,11 @@ enum Control {
             r.notes = try broker.allowSpaces(vm, q.names ?? [], for: caller)
             r.guests = broker.guestList.filter { $0.name == vm }
         case .revokeSpaces: r.notes = try broker.revokeSpaces(q.vm ?? "", q.names ?? [], for: caller)
+        case .allowKeys:
+            guard let vm = q.vm else { throw WardError("The VM's name is missing.") }
+            try broker.allowKeys(vm, q.names ?? [], of: places(), always: q.always ?? false, for: caller)
+            r.guests = broker.guestList.filter { $0.name == vm }
+        case .revokeKeys: r.notes = try broker.revokeKeys(q.vm ?? "", q.names ?? [], for: caller)
         case .log: r.log = broker.log(last: Int(q.seconds ?? 20))
         }
         return r

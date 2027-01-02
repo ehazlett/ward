@@ -17,6 +17,8 @@ public struct Home {
     var guestsDamaged: URL { url.appendingPathComponent("guests-damaged.json") }
     var guestFolder: URL { url.appendingPathComponent("guest") }
     func guestSocket(_ vm: String) -> String { guestFolder.appendingPathComponent("\(vm).sock").path }
+    /// No VM's name has a dot, so this is never another's socket for variables.
+    func guestAgentSocket(_ vm: String) -> String { guestFolder.appendingPathComponent("\(vm).ssh.sock").path }
     var log: URL { url.appendingPathComponent("log.jsonl") }
     public var exists: Bool { FileManager.default.fileExists(atPath: keyring.path) }
 

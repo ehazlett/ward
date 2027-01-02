@@ -73,11 +73,12 @@ If you use Herdr, Ward picks the space for the terminal you're in.
 
 ### Virtual machines
 
-Let a VM on your Mac read single variables, each with your approval:
+Let a VM on your Mac read single variables or use single SSH keys, each with your approval:
 
 ```sh
 ward guest allow dev API_TOKEN
 ward guest allow dev --space web     # or let it list a space and ask you for anything in it
+ward guest allow dev --ssh github    # an SSH agent for the VM, with only this key
 ```
 
 [Using Ward](docs/usage.md#virtual-machines) has the setup for the VM.

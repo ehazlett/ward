@@ -29,9 +29,11 @@ space's value is used. Git worktrees use their repository's space. Without Herdr
 | `ward guest allow` | a VM may read those variables until you revoke it |
 | `ward guest allow VM --space SPACE` | a VM may list and ask for the variables in that space until you revoke it |
 | a VM's `ward get NAME...` | those variables, for that VM, for an hour |
+| `ward guest allow VM --ssh KEY` | a VM may list that SSH key and ask to sign with it until you revoke it |
+| a VM's `ssh`, `git` | that SSH key, for that VM, for an hour |
 
 During that hour, any of your programs can use what you approved. Ward doesn't ask for what an unlock covers, except
-for the last four rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
+for the last six rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
 `ward run` ask again.
 
 To approve several things at once, name the variables with `ward get`, use a whole set with `ward run` or
@@ -173,8 +175,8 @@ Only 3 means the variable doesn't exist. `ward run` exits with your command's co
 ## Virtual machines
 
 A program in a VM on your Mac can read a variable from Ward, if you allowed that VM the variable and approve the
-read. If you let it, it can also list what a space has and ask you for it. It reaches nothing else: it can't change,
-unlock or sign.
+read. If you let it, it can also list what a space has and ask you for it, and its `ssh` and `git` can
+[sign with the SSH keys](#ssh-keys-for-a-vm) you allowed it. It reaches nothing else: it can't change or unlock anything.
 
 ```sh
 ward guest allow dev API_TOKEN NPM_TOKEN      # also --space, --global, --set
@@ -246,6 +248,77 @@ a space of the same name. Until you run `ward guest allow` for it again, the VM 
 Ward 1.4.0 and older give nothing to a VM that may only ask, but can't turn asking off either. Before you go back to
 one, run `ward guest revoke VM --space SPACE`. After updating again, check `ward guest ls`.
 
+### SSH keys for a VM
+
+Let a VM use some of your SSH keys, and no others:
+
+```sh
+ward guest allow dev --ssh github             # repeat --ssh for more; also --space, --global, --always
+ward guest ls                                 # the keys, and where the VM's SSH agent is
+ward guest revoke dev --ssh github            # takes it back, and asks nobody
+ward guest revoke dev                         # takes back everything, variables too
+```
+
+`allow` always asks for Touch ID. It makes a second socket for the VM and prints its path, such as
+`~/.local/share/ward/guest/dev.ssh.sock`. That is an SSH agent with only these keys: the VM can't see the others, or ask
+for them. The private keys stay in Ward. Keys are allowed by themselves, not in one command with variables. Names can be
+given for one space at a time, and a VM can have up to 16 keys.
+
+Bring that socket into the VM and point `SSH_AUTH_SOCK` at it. If your VM platform can
+[carry a Unix socket](#getting-the-socket-into-the-vm), it does so for this one as for the other. Or use SSH:
+
+```sh
+ssh me@vm rm -f /home/me/ward-ssh.sock        # one left by an earlier connection isn't replaced
+ssh -N -o ExitOnForwardFailure=yes -R /home/me/ward-ssh.sock:$HOME/.local/share/ward/guest/dev.ssh.sock me@vm
+```
+
+Then, in the VM, where nothing of Ward's has to be installed:
+
+```sh
+export SSH_AUTH_SOCK=/home/me/ward-ssh.sock
+ssh-add -l                                    # lists only the keys you allowed
+git fetch
+```
+
+Don't forward `agent.sock`, Ward's own agent, or use `ssh -A` to the VM with it. That gives the VM every key.
+
+- The first signature with each key asks you, and the prompt names the key and the VM. After a yes, that VM can sign with
+  that key for an hour, or for as long as `ward serve --unlock` says. `ward lock` ends it, and so does any `allow` or
+  `revoke` for the VM. With `--always`, for the VM or on the key, every signature asks.
+- What you approved for your Mac's own programs or for another VM doesn't count, nor does an unlocked space. Approving a
+  VM's signature opens nothing for them either.
+- A key keeps its permission when you rename it. If you delete or move it, the VM can't use it, and `ward guest ls` shows
+  it as missing, with its fingerprint. If you add the same key again, it is allowed again, so revoke it if you don't
+  want that: `ward guest revoke dev --ssh SHA256:...`.
+- `revoke --ssh NAME` takes that name's key from every space, and prints the space and fingerprint of each key it took and
+  what the VM still has. To be sure that nothing is left, use `ward guest revoke dev`.
+- The prompt has to fit in 160 characters with both names. If a new name of the key is too long for that, signing
+  fails without asking, and `ward guest ls` and `ward log` say so. Give it a shorter one.
+- The socket is there while the VM has a key. When you revoke its last one, it goes, and comes back at the same path when
+  you allow one again. If your VM platform looks for the socket only when the VM starts, restart the VM then. SSH
+  finds it again by itself.
+
+If `git` or `ssh` in a VM suddenly fails, with "agent refused operation" or "Permission denied", it can be that Ward
+refuses the VM's requests for a while: after you said no for a minute, and after three prompts in a row that nobody
+approved for 15 minutes or more. That also holds up the VM's variables, unless they are approved already, and the
+reverse. A timer in the VM that runs `git fetch` while you are away can cause it. `ward guest ls` shows the pause, and
+running `ward guest allow` for the VM again clears it. See [When a VM asks too much](#when-a-vm-asks-too-much).
+
+Many connections at once wait for each other and don't fail: Ward answers 16 of a VM's at a time, and 64 more wait. Past
+that, new ones are refused. After 600 messages at once, which is about 200 logins, it answers 10 a second.
+
+A server usually takes six tries, and `ssh` offers the agent's keys one by one. If a VM has more keys than that, say
+which one is for which server. Put its public half (`ward pub github`) in a file in the VM, and in `~/.ssh/config` there:
+
+```
+Host github.com
+  IdentityFile ~/.ssh/github.pub
+  IdentitiesOnly yes
+```
+
+Ward 1.5.0 and older know no keys of VMs: they remove the socket, and keep or drop what you allowed without saying so.
+Before you go back to one, run `ward guest revoke VM --ssh KEY`. After updating again, check `ward guest ls`.
+
 ### Getting the client into the VM
 
 The client is a single file for Linux. Releases have `ward-linux-arm64` and `ward-linux-amd64`, with checksums, and
@@ -291,6 +364,8 @@ in a row that nobody approved for 15 minutes, then an hour, then 4 hours. What t
 the one minute then. Approving new access clears both, and so does `ward guest allow`. Approving a read of something
 allowed doesn't clear the pause for new access. Nothing that is approved already stops working during a pause.
 
+Variables and SSH keys that you allowed the VM count together here, and pause together.
+
 A phone with notifications is told of a VM's request too. To stop a VM while you are away, revoke it over SSH:
 
 ```sh
@@ -306,7 +381,7 @@ unlocks. While an app keeps calling it, Ward leaves it to that app to show reque
 Touch ID. If nothing is watching, Ward prompts by itself.
 
 `unlocked` lists whole spaces, and `holds` single approvals. A request with `"effect": "hold"` opens only what its
-`purpose` names, for `seconds`. With `"effect": "permission"` it lets a VM read or ask for something until that is revoked. In
+`purpose` names, for `seconds`. With `"effect": "permission"` it lets a VM read, use or ask for something until that is revoked. In
 `holds`, `who` says which VM an approval is for, and is left out for your Mac's own programs. The comments in
 `Sources/WardCore/Broker.swift` say how to show them.
 
@@ -320,15 +395,15 @@ each; see `Sources/WardCore/Phone.swift` for the format.
 - Approving a request on the phone opens only what it names. An app that doesn't know of single approvals yet says that
   the space is unlocked, then shows it as locked, without a lock button. To end the approval, use `ward lock`, or
   unlock and lock the space in the app.
-- A VM's read can be approved from a phone. If the app supports approvals for VMs, that lasts for the hour, and
-  `ward guest allow` can be approved there as well. With another app, each approval is for a single read, and
+- A VM's read or signature can be approved from a phone. If the app supports approvals for VMs, that lasts for the hour, and
+  `ward guest allow` can be approved there as well. With another app, each approval is for a single read or signature, and
   `ward guest allow` isn't shown. After updating the app, open it once so that Ward knows. Revoking takes the Mac, or
   SSH.
 - A request for several variables by name needs an app that supports it, which shows every name at any text size. Other
   apps aren't shown the request or told of it, and if Touch ID isn't available, it fails at once. Until yours supports
   it, answer at the Mac, or unlock the space from the app, which is enough for a request with `--use-unlock` but opens
   everything in the space.
-- So do a VM's request for new access or for several variables, and `ward guest allow` with only `--space`. Until your app
+- So do a VM's request for new access or for several variables, and `ward guest allow` with only `--space` or with `--ssh`. Until your app
   supports it, answer those at the Mac. If Touch ID can't ask then, the VM is told so at once. A reason that a VM gives for
   reading something it is allowed is only shown at the Mac.
 - If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a

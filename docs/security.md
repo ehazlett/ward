@@ -26,7 +26,7 @@
   asked for. Using something approved also combines what two Macs changed in its space, so that you get the value
   that counts. Otherwise syncing waits for `ward unlock`: to accept a new Mac, for one.
 - A VM gets a socket of its own, which answers the read of variables by name, the list of their names if you let the VM
-  ask, and nothing else. Both what the VM may read and each read need your approval. What you allowed is kept in
+  ask, and nothing else. SSH keys have another one, below. Both what the VM may read and each read need your approval. What you allowed is kept in
   `guests.json`, on this Mac only, and sealed with the space's key, so that a line added or changed there gives no value.
 - Letting a VM ask from a space (`ward guest allow VM --space SPACE`) gives it the names of all variables there, also of
   those you add later and while everything is locked, and lets it bring up prompts. It gives no value: each request has a
@@ -35,6 +35,13 @@
   time, with `ward lock`, with any `ward guest allow` or `revoke` for the VM, when Ward stops, and when the variable is removed,
   moved or set to ask every time. It unlocks nothing for other programs, and an unlock opens nothing to a VM. As above,
   this is a rule of Ward's, which has the space's key in memory meanwhile.
+- A VM that you allow an SSH key (`ward guest allow VM --ssh KEY`) gets a second socket: an SSH agent that lists and signs with
+  only that VM's keys, and refuses everything else. What you allowed is kept by the public key in `guests.json`, sealed in
+  the same way, so a line added there can have a key listed and a prompt shown, but gives no signature. Each key asks for
+  itself, and a yes is for that VM and that key. No approval of the Mac's or of another VM, and no unlock, lets a VM sign.
+- Once `ward guest revoke` returns, the VM gets no further signature with what it took, also on connections that are open
+  and for requests that wait. `ward guest revoke VM` is the one that doesn't depend on names: `revoke --ssh NAME` looks the
+  name up in `keyring.json`, which can't be checked without asking you, so look at the fingerprints it prints.
 - A new version of Ward starts only once such approvals have ended, like any other.
 - Ward gets the calling process from the kernel, not from what the caller says. Each use is recorded in
   `log.jsonl`, without values.
@@ -50,6 +57,20 @@
   only a label.
 - A variable that a VM has read can't be taken back. Revoking stops further reads. If you don't trust the VM any
   more, replace the value.
+- An SSH key that you allow a VM signs anything, for any server that takes that key. Ward doesn't know or show which server
+  a signature is for, or whether it is for a login at all. With a key for a Git server, the VM can do whatever the key
+  can do there, in every repository. Use a key of its own for each VM, with only the access it needs.
+- While a VM's signature is approved, every program in the VM can sign with that key, and so can whatever else can open the
+  socket. With `--always`, each signature asks.
+- If this Mac has Remote Login on and takes a key that you allow a VM, the VM can log in to the Mac as you. It is then one of
+  your own programs, and can use all that is approved or unlocked there. Don't allow a VM such a key.
+- Revoking a key stops new signatures. It doesn't end SSH sessions that are open already, which the VM keeps until they
+  are closed there or on the server.
+- A key that you delete from Ward and add again, or move away and back, is allowed to the VM again. Each signature still
+  asks as before. Revoke the key as well if the VM shouldn't have it.
+- `ssh -A` in the VM passes the VM's keys on to the server it logs in to, which can ask for signatures while that connection
+  lasts. And forwarding Ward's main socket, `agent.sock`, into a VM gives the VM every key, with the Mac's approvals. Forward
+  only the VM's own.
 - A VM can learn from the answers whether you refused, didn't answer or couldn't be asked, and from a quick one that
   an approval lasts. It isn't told whether a variable exists that it may neither read nor ask for. One that may ask from a
   space also learns which variables are there, and whether sets have different values for one. It isn't told spaces or sets.
