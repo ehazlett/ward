@@ -717,6 +717,63 @@ extension GuestTests {
         q.verb = .revokeSpaces
         XCTAssertEqual(try Control.answer(q, b, outside).notes, []); XCTAssertEqual(b.guestList.count, 0)
     }
+
+    // MARK: at the edges
+
+    /// What a space is called is shown as it is, in every prompt, and can't start a line.
+    func testASpaceWithAnOddName() throws {
+        let b = try broker()
+        for (space, shown) in [("a, global", "a, global"), ("say \"hi\"", "say \"hi\""), ("宇宙", "宇宙")] {
+            try set(b, ["ODD": space], space); reset(b)
+            try allowSpaces(b, "dev", space)
+            XCTAssertEqual(approver.reasons.last, "let VM dev ask for ANY variable in \(shown) and list them, UNTIL REVOKED. Gives no value yet (asked by zsh)")
+            XCTAssertEqual(try several(["ODD"], why: "fix"), values(["ODD": space]))
+            XCTAssertEqual(approver.reasons.last, "give VM dev NEW ACCESS to ODD of \(shown)/default for 1 hour, through \(program). The VM says: \"fix\"")
+            try b.revokeSpaces("dev", [space], for: outside)
+        }
+    }
+
+    /// As many as a request may have, and a reason in a wide script that is as long as one may be.
+    func testTheMostThatFits() throws {
+        let b = try broker(), all = Dictionary(uniqueKeysWithValues: "ABCDEFGHIJKLMNOP".map { (String($0), "1") })
+        try set(b, all); try allowSpaces(b, "dev", "global"); reset(b)
+        try asks(1) { XCTAssertEqual(try several(all.keys.sorted()), values(all)) }
+        XCTAssertTrue(approver.reasons[0].contains("A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P of global/default for 1 hour"))
+        reset(b)
+        // Repeats count once.
+        try asks(1) { XCTAssertEqual(try several(all.keys.sorted() + ["A"]), values(all)) }
+        reset(b)
+        XCTAssertEqual(try several(["A"], why: String(repeating: "密", count: 120)), values(["A": "1"]))
+        XCTAssertEqual(approver.reasons[0].unicodeScalars.count, 160); XCTAssertTrue(approver.reasons[0].hasSuffix("密…\""))
+    }
+
+    /// Another Mac's space that isn't shared with this one any more: nothing of it is listed or asked for, and a
+    /// later space's value isn't given in its place.
+    func testASpaceThatThisMacCannotOpen() throws {
+        var b = try broker()
+        try readyToAsk(b)
+        var ring = try home.load()
+        ring.spaces[ring.spaces.firstIndex { $0.name == "web" }!].wraps = [:]
+        try home.save(ring); b = try broker(); approver.forget()
+        try asks(0) {
+            XCTAssertEqual(try said(#"{"v":1,"list":true}"#), #"{"names":["BOTH","G","H"]}"# + "\n")
+            for n in ["W", "BOTH"] { XCTAssertEqual(try get(n), problem(.notAllowed), n) }
+            XCTAssertEqual(try several(["G", "W"]), problem(.notAllowed, "W"))
+        }
+        try asks(1) { XCTAssertEqual(try get("G"), value("g")) }
+        approver.forget()
+        XCTAssertThrowsError(try allowSpaces(b, "ci", "web")); XCTAssertEqual(approver.reasons, [])
+    }
+
+    /// Several that are all allowed by name are more than an app that can't show it all is given, too.
+    func testSeveralAllowedNamesNeedAPhoneThatShowsThemAll() throws {
+        let setup = try broker()
+        try ready(setup); let phone = FakePhone(); try phone.pair(setup); reset(setup)
+        let b = try broker(prompts: false), (p, id) = try listed(b, request(["A", "B"]))
+        for terms in [nil, 1] as [Int?] { XCTAssertEqual(try watch(b, phone, terms).pending, []); refused("Nothing waits") { try answer(b, phone, id, terms) } }
+        XCTAssertEqual(try watch(b, phone, 2).pending.map(\.purpose), ["open A, B of global/default to VM dev, through \(program)"])
+        try answer(b, phone, id, 2); XCTAssertEqual(p.rest(), values(["A": "1", "B": "2"]))
+    }
 }
 
 extension GuestSyncTests {
@@ -821,6 +878,34 @@ extension GuestSyncTests {
             XCTAssertThrowsError(try ask(a, ["A", "B"]), "\(always)")
             XCTAssertEqual(a.broker.holds, [])
             for m in [a, b] { _ = m.broker.whenSynced() }
+        }
+    }
+
+    /// Two Macs changed a variable at once in a space `web` that this one didn't make, and nothing is combined
+    /// yet. It gets one of theirs or nothing, and never what a later space has.
+    func testAVariableChangedTwiceInASecondSpaceOfAName() throws {
+        for mineStays in [true, false] {
+            var a: Mac!, b: Mac!, c: Mac!, first = "", second = ""
+            repeat {
+                for m in [a, b, c] { _ = m?.broker.whenSynced() }
+                code = ""; cloud.all = [:]; cloud.down = false
+                a = try Mac("a", cloud, code: &code); try a.set(["X": "global"])
+                b = try Mac("b", cloud, code: &code); c = try Mac("c", cloud, code: &code)
+                for m in [a!, b!, c!, a!, b!, c!] { try m.openAll() }
+                cloud.down = true; try a.set(["W": "w"], "web"); a.lock()
+                cloud.down = false; try b.set(["X": "0"], "web"); try c.openAll()
+                first = a.broker.spaces.first { $0.name == "web" }!.id; second = b.broker.spaces.first { $0.name == "web" }!.id
+            } while (first < second) != mineStays
+            XCTAssertNotEqual(first, second)
+            cloud.down = true; try b.set(["X": "1"], "web"); try c.set(["X": "2"], "web"); b.lock(); c.lock()
+            cloud.down = false; b.sync(); c.sync(); a.sync(); cloud.down = true
+            let ring = try a.home.load()
+            XCTAssertEqual(ring.spaces(named: "web").count, 2)
+            XCTAssertGreaterThan(Set(ring.items.filter { $0.space == second }.map(\.id)).map { ring.versions(of: $0).count }.max() ?? 0, 1, "not combined yet")
+            _ = try a.broker.allowSpaces("d", ["web", "global"], for: a.who); a.lock()
+            if let got = try? ask(a, ["X"]) { XCTAssertTrue([["X": "1"], ["X": "2"]].contains(got), "\(got)") } else { XCTAssertEqual(a.broker.holds, []) }
+            cloud.down = false
+            for m in [a!, b!, c!] { _ = m.broker.whenSynced() }
         }
     }
 }
