@@ -27,10 +27,11 @@ space's value is used. Git worktrees use their repository's space. Without Herdr
 | `ward unlock` | everything in the space and in `global`, for an hour |
 | `ward get`, and anything that removes, moves, renames or pairs | that one time |
 | `ward guest allow` | a VM may read those variables until you revoke it |
-| a VM's `ward get NAME` | that variable, for that VM, for an hour |
+| `ward guest allow VM --space SPACE` | a VM may list and ask for the variables in that space until you revoke it |
+| a VM's `ward get NAME...` | those variables, for that VM, for an hour |
 
 During that hour, any of your programs can use what you approved. Ward doesn't ask for what an unlock covers, except
-for the last three rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
+for the last four rows, for what has `--always`, and for spaces you aren't in. A variable added to a set makes the next
 `ward run` ask again.
 
 To approve several things at once, name the variables with `ward get`, use a whole set with `ward run` or
@@ -172,7 +173,8 @@ Only 3 means the variable doesn't exist. `ward run` exits with your command's co
 ## Virtual machines
 
 A program in a VM on your Mac can read a variable from Ward, if you allowed that VM the variable and approve the
-read. It reaches nothing else: it can't list, change, unlock or sign.
+read. If you let it, it can also list what a space has and ask you for it. It reaches nothing else: it can't change,
+unlock or sign.
 
 ```sh
 ward guest allow dev API_TOKEN NPM_TOKEN      # also --space, --global, --set
@@ -189,6 +191,7 @@ In the VM:
 
 ```sh
 ward get API_TOKEN
+ward get API_TOKEN NPM_TOKEN                  # NAME=value lines, with one approval; --json for an object
 ```
 
 The first read of each variable asks you. That VM can then read that variable for an hour without asking, or for as
@@ -197,14 +200,61 @@ that you allowed with `--always`, or that is in a set marked `--always`, asks on
 `allow` says so. Unlocking a space doesn't let a VM read without asking, and approving a VM's read doesn't open
 anything for your Mac's own programs.
 
+### Letting a VM ask
+
+If you don't know yet what a VM will need, let it ask for anything in the spaces you name:
+
+```sh
+ward guest allow dev --space web --global     # repeat --space for more
+ward guest revoke dev --space web             # takes it back for that space, and asks nobody
+```
+
+With variable names, `allow` says what the VM may read. With only `--space`, it lets the VM list the variables there and
+ask for them, also those you add later. That gives it no value: each request asks you, and the prompt says NEW ACCESS.
+`allow` needs Touch ID for either, and makes the VM's socket.
+
+In the VM:
+
+```sh
+ward ls                                       # the names it may ask for, without values
+ward get GH_TOKEN NPM_TOKEN --why "file an issue"
+```
+
+- A yes gives exactly the variables in the prompt to that VM, for an hour or as long as `ward serve --unlock` says.
+  Nothing is saved, so after that it asks again. If one of them asks every time, the whole request is for that one time.
+- `--why` takes up to 120 characters. The prompt shows them last, in quotes after "The VM says:", and cuts them if there
+  is no room. Accents and marks that some scripts need can be missing.
+- Up to 16 variables can be asked for at once, and the prompt has to fit in 160 characters with the VM's name, every
+  variable, space and set. That is about three names with a short reason. Otherwise Ward refuses without asking: ask for
+  fewer, or give the VM a shorter name. `allow` and `ward guest ls` name the variables that are too long even alone.
+- If one of several isn't there, the VM gets none of them, and nobody is asked.
+
+Ward looks for a name in the spaces in the order you gave them, and takes it from the first that has it. Spaces that you
+allow later come last. To change the order, revoke and allow them again. Within a space, the default set counts first,
+then the set that the variable is in. If several sets have values of their own for it, Ward can't tell which is meant and
+refuses. Put it in both sets with one value (`ward update NAME --from prod --set staging`, once the other value is
+removed), or choose one with `ward guest allow dev NAME --set prod`. A variable that you allowed by name is always that
+one.
+
+`ward guest revoke dev --space web` ends the VM's approvals and its waiting requests for new access. What you allowed it by
+name stays, and Ward prints it. `ward guest revoke dev NAME` ends an approval that the VM asked for too, but it can ask
+again. Without a name or space, `revoke` takes everything.
+
+`ward guest ls` shows the spaces, with "not checked" while they are locked. "allow again" means that another Mac made
+a space of the same name. Until you run `ward guest allow` for it again, the VM can't ask for what is only there.
+
+Ward 1.4.0 and older give nothing to a VM that may only ask, but can't turn asking off either. Before you go back to
+one, run `ward guest revoke VM --space SPACE`. After updating again, check `ward guest ls`.
+
 ### Getting the client into the VM
 
 The client is a single file for Linux. Releases have `ward-linux-arm64` and `ward-linux-amd64`, with checksums, and
 `scripts/build-guest.sh` builds them. Put the one for your VM in its image as `/usr/local/bin/ward`, with mode 0755.
 It looks for the socket at `/run/host/ward.sock`, or wherever `WARD_SOCKET` says.
 
-Its exit codes are those [listed above](#scripts), where 3 means that the VM isn't allowed the variable, whether or
-not it exists, and 7 that nothing answered.
+Its exit codes are those [listed above](#scripts), where 3 means that the VM isn't allowed the variable or that it
+isn't there, and 7 that nothing answered. An older client can ask for one variable at a time, also for one that it isn't
+allowed yet. `ward ls`, several names and `--why` need a new one on both sides.
 
 ### Getting the socket into the VM
 
@@ -236,6 +286,11 @@ A VM's requests wait for yours, and show one at a time. After you refuse one, Wa
 minute. After three in a row that nobody approved, it does for 15 minutes, then for an hour after one more, and for 4
 hours after each one from then on. Approving a read, or `ward guest allow`, clears that. `ward guest ls` shows it.
 
+For what the VM isn't allowed by name, it is stricter. After a no, Ward refuses such requests for 5 minutes, and after two
+in a row that nobody approved for 15 minutes, then an hour, then 4 hours. What the VM is allowed by name pauses only for
+the one minute then. Approving new access clears both, and so does `ward guest allow`. Approving a read of something
+allowed doesn't clear the pause for new access. Nothing that is approved already stops working during a pause.
+
 A phone with notifications is told of a VM's request too. To stop a VM while you are away, revoke it over SSH:
 
 ```sh
@@ -251,7 +306,7 @@ unlocks. While an app keeps calling it, Ward leaves it to that app to show reque
 Touch ID. If nothing is watching, Ward prompts by itself.
 
 `unlocked` lists whole spaces, and `holds` single approvals. A request with `"effect": "hold"` opens only what its
-`purpose` names, for `seconds`. With `"effect": "permission"` it lets a VM read something until that is revoked. In
+`purpose` names, for `seconds`. With `"effect": "permission"` it lets a VM read or ask for something until that is revoked. In
 `holds`, `who` says which VM an approval is for, and is left out for your Mac's own programs. The comments in
 `Sources/WardCore/Broker.swift` say how to show them.
 
@@ -273,6 +328,9 @@ each; see `Sources/WardCore/Phone.swift` for the format.
   apps aren't shown the request or told of it, and if Touch ID isn't available, it fails at once. Until yours supports
   it, answer at the Mac, or unlock the space from the app, which is enough for a request with `--use-unlock` but opens
   everything in the space.
+- So do a VM's request for new access or for several variables, and `ward guest allow` with only `--space`. Until your app
+  supports it, answer those at the Mac. If Touch ID can't ask then, the VM is told so at once. A reason that a VM gives for
+  reading something it is allowed is only shown at the Mac.
 - If Touch ID isn't available, because the screen is locked or the lid is closed, Ward waits two minutes for a
   paired phone.
 - To remove a phone, run `ward unpair NAME`. If you lost it, delete its key from `~/.ssh/authorized_keys` as well.
