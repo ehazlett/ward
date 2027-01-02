@@ -256,6 +256,28 @@ Its exit codes are those [listed above](#scripts), where 3 means that the VM isn
 isn't there, and 7 that nothing answered. An older client can ask for one variable at a time, also for one that it isn't
 allowed yet. `ward ls`, several names and `--why` need a new one on both sides.
 
+### Updating the client
+
+In the VM:
+
+```sh
+ward update
+```
+
+It replaces its own file with the one from the latest release on GitHub, if that is newer. If anything goes wrong, or you
+stop it, the client you had stays as it was. Where your user can't write, as in `/usr/local/bin`, it prints the `sudo`
+command to run instead.
+
+- Clients of Ward 1.5.0 and older have no `ward update`. Replace those by hand once, as above.
+- The VM needs to reach `github.com` and where it keeps its files, `*.githubusercontent.com`, over HTTPS, and needs the
+  usual certificates (the `ca-certificates` package). Your Mac isn't involved.
+- Behind a proxy, set `HTTPS_PROXY`. `sudo` drops it unless told otherwise, so the command that Ward prints has
+  `--preserve-env` with its name.
+- A VM made again from an old image has the old client again, so update the image too.
+- A client that you built yourself doesn't update itself.
+
+[Security](security.md#what-it-doesnt-protect-against) says what you trust when you update.
+
 ### Getting the socket into the VM
 
 If your VM platform can bring a Unix socket of the host into a VM, give it the path that `allow` printed, as
