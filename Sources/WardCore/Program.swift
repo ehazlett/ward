@@ -247,7 +247,7 @@ public enum Ward {
 
     /// Makes room for the connections of all VMs at their limits beside the Mac's own: a launched process may have
     /// 256 files. Gives back what went wrong, which stops nothing.
-    private static func allowFiles() -> String? {
+    static func allowFiles() -> String? {
         var files = rlimit()
         guard getrlimit(RLIMIT_NOFILE, &files) == 0 else { return "The limit of open files could not be read: \(String(cString: strerror(errno)))" }
         let most = min(4096, files.rlim_max)

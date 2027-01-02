@@ -12,7 +12,8 @@ pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null; rm -rf "$T"' EXIT
 fails=0
 ok() { if [[ "$2" == *"$3"* ]]; then echo "ok    $1"; else echo "FAIL  $1: got [$2], wanted [$3]"; fails=1; fi; }
-serve() { "$W" serve "$@" >"$T/out" 2>"$T/prompts" & pids+=($!); SERVER=$!; for _ in $(seq 100); do [ -S "$WARD_HOME/ward.sock" ] && "$W" status >/dev/null 2>&1 && return; sleep 0.1; done; cat "$T/out" "$T/prompts"; exit 1; }
+# With FILES it starts with that limit of open files.
+serve() { ([ -z "${FILES-}" ] || ulimit -Sn "$FILES"; exec "$W" serve "$@") >"$T/out" 2>"$T/prompts" & pids+=($!); SERVER=$!; for _ in $(seq 100); do [ -S "$WARD_HOME/ward.sock" ] && "$W" status >/dev/null 2>&1 && return; sleep 0.1; done; cat "$T/out" "$T/prompts"; exit 1; }
 code() { local c=0; "$@" >/dev/null 2>&1 || c=$?; echo "exit $c"; }
 asked() { grep -c PROMPT "$T/prompts" || true; }
 stop() { kill "$SERVER"; wait "$SERVER" 2>/dev/null || true; }
@@ -37,7 +38,10 @@ ok "ssh-add cannot remove them" "$(ssh-add -D 2>&1 || true)" "ailed"
 
 ssh-keygen -q -t ed25519 -N '' -f "$T/host"
 PORT=$((20000 + RANDOM % 20000))
-printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s\nAuthorizedKeysFile %s\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' $PORT "$T/host" "$T/authorized" >"$T/sshd"
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s\nAuthorizedKeysFile %s\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nMaxStartups 200\n' $PORT "$T/host" "$T/authorized" >"$T/sshd"
+# Only so is a key in its log that it was offered and didn't take. And it is not to turn logins away by itself.
+echo 'LogLevel VERBOSE' >>"$T/sshd"
+if (cat "$T/sshd"; echo 'PerSourcePenalties no') >"$T/sshd2"; /usr/sbin/sshd -t -f "$T/sshd2" 2>/dev/null; then mv "$T/sshd2" "$T/sshd"; fi
 printf '[127.0.0.1]:%s %s\n' $PORT "$(cat "$T/host.pub")" >"$T/known"
 /usr/sbin/sshd -D -e -f "$T/sshd" 2>"$T/sshd.log" & pids+=($!)
 for _ in $(seq 50); do nc -z 127.0.0.1 $PORT 2>/dev/null && break; sleep 0.1; done
@@ -298,6 +302,83 @@ ok "take one space back" "$("$W" guest revoke dev --global)$(code vm get LAX)$(v
 VM dev may still read PLAIN of global/default. To end that too: ward guest revoke dev PLAINexit 3a b"
 stop; serve; ok "which a restart keeps" "$("$W" guest ls | grep 'may ask')" "  may ask from web  not checked"
 ok "take the rest" "$("$W" guest revoke dev PLAIN)$("$W" guest revoke dev --space web)$(ls "$WARD_HOME/guest")$("$W" guest revoke dev --space web 2>&1 || true)" "VM dev may no longer read PLAIN.VM dev may no longer ask from web.ward: No VM named dev"
+# A VM's SSH keys: its own ssh and git, through a relay, with a server that says which keys it was offered.
+for k in github deploy infra; do ssh-keygen -q -t ed25519 -N '' -C $k -f "$T/$k"; "$W" add "$T/$k" $k --global >/dev/null; rm "$T/$k"; done
+print() { ssh-keygen -lf "$T/$1.pub" | cut -d' ' -f2; }
+takes() { cat "${@/#/$T/}" >"$T/authorized"; } # The server, from now on.
+python3 "$T/relay.py" "$WARD_HOME/guest/dev.ssh.sock" "$T/vm-ssh.sock" & pids+=($!)
+for _ in $(seq 50); do [ -S "$T/vm-ssh.sock" ] && break; sleep 0.1; done
+printf 'Host git\n  HostName 127.0.0.1\n  Port %s\n  UserKnownHostsFile %s\n  GlobalKnownHostsFile /dev/null\n  IdentityFile none\n  BatchMode yes\n' $PORT "$T/known" >"$T/config"
+vmlogin() { SSH_AUTH_SOCK=$T/vm-ssh.sock ssh -F "$T/config" git echo logged-in-ok 2>&1 || true; }
+vmgit() { SSH_AUTH_SOCK=$T/vm-ssh.sock GIT_SSH_COMMAND="ssh -F $T/config" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$T/clone" -c user.name=x -c user.email=x@example.com "$@"; }
+mark() { LOGGED=$(wc -l <"$T/sshd.log"); }
+offered() { sleep 0.3; tail -n +$((LOGGED + 1)) "$T/sshd.log" | grep -c "$1 publickey .*$(print "$2")" || true; }
+# In whatever way: one that the server takes is there as an accepted key before anything is signed with it.
+seen() { sleep 0.3; tail -n +$((LOGGED + 1)) "$T/sshd.log" | grep -qF "$(print "$1")" && echo seen || echo unseen; }
+many() { seq "$1" | xargs -P "$2" -I{} sh -c 'ssh -F "$0" git echo logged-in-ok 2>&1' "$T/config" | grep -c logged-in-ok || true; }
+before=$(asked)
+ok "what is no usage of --ssh" "$(code "$W" guest allow dev TOKEN --ssh github)$(code "$W" guest allow dev --ssh github --set prod)$(code "$W" guest allow dev --ssh github --global --space web)$(code "$W" guest allow --ssh github)$(code "$W" guest revoke dev TOKEN --ssh github)$(code "$W" guest revoke dev --ssh github --global)$(code "$W" guest revoke dev --ssh github --set prod)$(code "$W" guest allow dev --ssh)" "exit 2exit 2exit 2exit 2exit 2exit 2exit 2exit 2"
+ok "none of those asked, nor does a key that isn't there" "$(code "$W" guest allow dev --ssh nope)$(( $(asked) - before ))" "exit 10"
+ok "allow a VM two keys" "$("$W" guest allow dev --ssh github --ssh deploy --global)" "VM dev may use the SSH keys github, deploy until you revoke it. The first signature with each asks you.
+Its SSH agent is $WARD_HOME/guest/dev.ssh.sock"
+ok "its prompt has all of it" "$(tail -1 "$T/prompts")" "PROMPT let VM dev USE SSH keys UNTIL REVOKED, each for 1 hour per yes, of global: github, deploy (asked by "
+ok "both sockets are its own" "$(ls "$WARD_HOME/guest" | tr '\n' ' ')$(stat -f %Lp "$WARD_HOME/guest/dev.ssh.sock")" "dev.sock dev.ssh.sock 600"
+"$W" lock >/dev/null; before=$(asked)
+ok "the VM lists those two only" "$(SSH_AUTH_SOCK=$T/vm-ssh.sock ssh-add -l | cut -d' ' -f2,3 | tr '\n' '|')$(( $(asked) - before ))" "$(print github) github|$(print deploy) deploy|0"
+ok "and can't add or remove any" "$(SSH_AUTH_SOCK=$T/vm-ssh.sock ssh-add -D 2>&1 || true)" "ailed"
+git init -q --bare "$T/repo.git"; git init -q "$T/clone"; vmgit remote add origin "git:$T/repo.git"
+takes github.pub; vmgit commit -q --allow-empty -m one
+ok "git push from the VM" "$(vmgit push -q origin HEAD:refs/heads/main 2>&1 || echo failed)$(git -C "$T/repo.git" log --format=%s main)" "one"
+ok "its prompt names the VM and the key" "$(tail -1 "$T/prompts" | tr A-Z a-z)" 'prompt open the ssh key "github" of global to vm dev for 1 hour, through python'
+ok "git fetch, which asks nobody now" "$(vmgit fetch -q origin 2>&1 || echo failed)$(vmgit log --format=%s origin/main)$(( $(asked) - before ))" "one1"
+# A key that it isn't allowed, while that is approved on the Mac. The ones it has are refused, and the log says so.
+takes infra.pub; ok "the Mac logs in with another key" "$(login)" "logged-in-ok"
+mark; before=$(asked); ok "the VM can't" "$(vmlogin)$(( $(asked) - before ))" "ermission denied"
+ok "and never offered it" "$(offered Failed github)$(offered Failed deploy)$(seen infra)" "11unseen"
+mark; ok "which the Mac still does" "$(login)$(offered Accepted infra)$(seen infra)" "logged-in-ok1seen"
+ok "guest ls has the keys" "$("$W" guest ls)" "  SSH agent  $WARD_HOME/guest/dev.ssh.sock
+  SSH key github  global  approved, "
+ok "the log has the VM and the key" "$("$W" log 20)" "VM dev: global/github, through "
+# Too much at once waits, and isn't failed.
+export SSH_AUTH_SOCK=$T/vm-ssh.sock; takes github.pub; before=$(asked)
+ok "24 logins at once" "$(many 24 24) $(( $(asked) - before ))" "24 0"
+ok "100 in a row" "$(many 100 1) $(( $(asked) - before ))" "100 0"
+"$W" lock >/dev/null; ok "24 at once with one prompt" "$(many 24 24) $(( $(asked) - before ))" "24 1"
+export SSH_AUTH_SOCK=$WARD_HOME/agent.sock
+# One of the two is taken back, with the relay still there.
+ok "take a key back" "$("$W" guest revoke dev --ssh github)" "Taken back: github of global $(print github)
+VM dev may still use: deploy of global $(print deploy)"
+mark; ok "git fetch fails" "$(vmgit fetch -q origin 2>&1 || echo failed)" "failed"
+takes deploy.pub; ok "a login with the other key goes on" "$(vmlogin)" "logged-in-ok"
+ok "the one taken back was never offered" "$(seen github) $(offered Failed deploy) $(offered Accepted deploy)" "unseen 1 1"
+stop; serve; ok "nor is it after a restart" "$(SSH_AUTH_SOCK=$T/vm-ssh.sock ssh-add -l | cut -d' ' -f3)" "deploy"
+ok "with the last one goes the agent" "$("$W" guest revoke dev --ssh deploy)$(ls "$WARD_HOME/guest")$(vmlogin)" "VM dev may use no SSH key now."
+ok "and none is left" "$(ls "$WARD_HOME/guest" | wc -l | tr -d ' ')$(vmlogin)" "0"
+"$W" guest allow dev --ssh github --global --always >/dev/null; takes github.pub; before=$(asked)
+ok "allowed again, it signs again, asking each time" "$(vmlogin)$(vmlogin)$(( $(asked) - before ))" "logged-in-oklogged-in-ok2"
+"$W" guest revoke dev >/dev/null; stop
+# With few files allowed at the start, and all VMs' connections taken.
+FILES=256 serve
+for i in $(seq 16); do "$W" guest allow vm$i --ssh github --global >/dev/null; done
+ok "Ward answers with all VMs' connections taken" "$(python3 - "$WARD_HOME" <<'PY'
+import resource, socket, struct, sys, time
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+framed = lambda b: struct.pack(">I", len(b)) + b
+def dial(path):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1] + path); return s
+def ask(s, b):
+    s.sendall(framed(b)); n, = struct.unpack(">I", s.recv(4, socket.MSG_WAITALL))
+    return s.recv(n, socket.MSG_WAITALL)[:1]
+agents = [dial(f"/guest/vm{i % 16 + 1}.ssh.sock") for i in range(256)]
+print(sum(ask(s, b"\x0b") == b"\x0c" for s in agents), end=" ")
+more = [dial(f"/guest/vm{i + 1}.ssh.sock") for i in range(16)]
+variables = [dial(f"/guest/vm{i // 8 + 1}.sock") for i in range(32)]; time.sleep(0.5) # Until they are all taken.
+print(dial("/guest/vm16.sock").recv(100), end=" ")
+print(ask(dial("/agent.sock"), b"\x0b"), ask(dial("/ward.sock"), b'{"verb":"status"}'), ask(agents[-1], b"\x0b"))
+PY
+)" "256 b'{\"error\":\"busy\"}\n' b'\x0c' b'{' b'\x0c'"
+for i in $(seq 16); do "$W" guest revoke vm$i >/dev/null; done; cp "$T/k1.pub" "$T/authorized"
+for k in github deploy infra; do "$W" rm $k --global >/dev/null; done
 "$W" guest allow dev TOKEN --global >/dev/null; stop
 export WARD_TEST_ANSWER=no; serve; unset WARD_TEST_ANSWER
 ok "a refusal has its code" "$(code vm get TOKEN)" "exit 4"; before=$(asked)

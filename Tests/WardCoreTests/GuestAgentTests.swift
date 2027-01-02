@@ -550,6 +550,15 @@ extension GuestTests {
         XCTAssertEqual([l.refused, Double(l.misses)] + l.pauses, [60, 3, 900, 3600, 14400])
     }
 
+    func testWardMakesRoomForFiles() throws {
+        var was = rlimit(); XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &was), 0)
+        defer { setrlimit(RLIMIT_NOFILE, &was) }
+        for (soft, then) in [(256, 4096), (5000, 5000)] as [(rlim_t, rlim_t)] {
+            var now = rlimit(rlim_cur: soft, rlim_max: was.rlim_max); XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &now), 0)
+            XCTAssertNil(Ward.allowFiles()); getrlimit(RLIMIT_NOFILE, &now); XCTAssertEqual(now.rlim_cur, then)
+        }
+    }
+
     func testAConnectionThatSaysNothingEnds() throws {
         let b = try broker { ($0.guests.request, $0.guests.agentIdle, $0.guests.agentIdleBusy, $0.guests.agentConnections) = (0.5, 4, 0.3, 2) }
         let (github, _, _) = try readyToSign(b); try signs(github)
