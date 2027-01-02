@@ -231,7 +231,8 @@ ok "ls does not mark it" "$("$W" ls | grep -c approved || true)" 0
 ok "guest ls" "$("$W" guest ls | grep TOKEN)" "approved, "
 ok "guest ls --json" "$("$W" guest ls --json | python3 -c 'import json,sys; print([(p["name"], p["state"]) for p in json.load(sys.stdin)["guests"][0]["permissions"]])')" "[('PLAIN', 'not checked'), ('TOKEN', 'ok')]"
 before=$(asked); ok "what is not allowed looks the same" "$(code vm get KEY)$(code vm get NOPE)$(( $(asked) - before ))" "exit 3exit 30"
-ok "a VM asks for one at a time" "$(code vm get TOKEN PLAIN)$(( $(asked) - before ))" "exit 20"
+ok "nor may it list or ask for another with one it may" "$(code vm ls)$(code vm get TOKEN NOPE)$(( $(asked) - before ))" "exit 3exit 30"
+ok "a VM asks for several at once" "$(vm get PLAIN TOKEN | tr '\n' '|')$(( $(asked) - before ))$(tail -1 "$T/prompts" | tr A-Z a-z)" "PLAIN=a b|TOKEN=hunter2|1prompt open plain, token of global/default to vm dev for 1 hour, through python"
 ok "the socket knows no command" "$(printf '{"verb":"status"}\n' | nc -U "$WARD_HOME/guest/dev.sock")" '{"error":"bad request"}'
 "$W" guest allow dev TOKEN --global --always >/dev/null; before=$(asked)
 ok "always asks each time" "$(vm get TOKEN)$(vm get TOKEN)$(( $(asked) - before ))" "hunter2hunter22"
@@ -272,6 +273,31 @@ ok "revoke one" "$("$W" guest revoke dev LONG)$(code vm get LONG)" "may no longe
 "$W" rm LONG --global >/dev/null # Too long for a command's environment.
 ok "revoke the VM" "$("$W" guest revoke dev)$(code vm get TOKEN)$(ls "$WARD_HOME/guest")" "may read nothing any more.exit 7"
 ok "revoke of none" "$("$W" guest revoke dev 2>&1 || true)" "No VM named dev"
+# A VM that may ask for anything in some spaces.
+printf 'one\n' | "$W" set TOKEN --space web >/dev/null; echo ghp | "$W" set GH_TOKEN --space web >/dev/null; printf 'L="a\\nb"\n' >"$T/line.env"; "$W" set --file "$T/line.env" --space web >/dev/null
+before=$(asked)
+ok "what is no usage of guest allow" "$(code "$W" guest allow dev)$(code "$W" guest allow dev --space web --always)$(code "$W" guest allow dev --global --set prod)$(code "$W" guest allow dev TOKEN --space web --global)$(code "$W" guest revoke dev --space web --set prod)" "exit 2exit 2exit 2exit 2exit 2"
+ok "its message has both forms" "$("$W" guest allow dev 2>&1 || true)" "ward guest allow dev API_TOKEN
+Or where it may ask for anything, as in: ward guest allow dev --space web"
+ok "none of those asked" "$(code "$W" guest allow dev --space nowhere)$(( $(asked) - before ))" "exit 10"
+ok "allow a VM to ask, in the order typed" "$("$W" guest allow dev --global --space web)" "until you revoke it: global, web"
+ok "its prompt has all of it" "$(tail -1 "$T/prompts")" "PROMPT let VM dev ask for ANY variable in global, web and list them, UNTIL REVOKED. Gives no value yet (asked by "
+"$W" guest revoke dev --global >/dev/null; "$W" guest allow dev --global >/dev/null
+ok "one that is allowed again comes last" "$("$W" guest ls | grep 'may ask' | tr '\n' '|')" "  may ask from web  not checked|  may ask from global  ok|"
+before=$(asked); ok "the VM lists names" "$(vm ls | grep TOKEN | tr '\n' '|')$(vm ls | grep -c hunter2 || true)$(( $(asked) - before ))" "GH_TOKEN|TOKEN|00"
+ok "and gets one after a yes" "$(vm get GH_TOKEN --why 'file an "issue"')$(vm get GH_TOKEN)$(( $(asked) - before ))" "ghpghp1"
+ok "its prompt says so" "$(tail -1 "$T/prompts" | tr A-Z a-z)" "prompt give vm dev new access to gh_token of web/default for 1 hour, through python"
+ok "and ends with the reason" "$(tail -1 "$T/prompts")" ". The VM says: \"file an 'issue'\""
+ok "the first space's value" "$(vm get TOKEN)" "one"
+ok "several from both" "$(vm get PLAIN TOKEN --json)$(tail -1 "$T/prompts")" '{"PLAIN":"a b","TOKEN":"one"}PROMPT give VM dev NEW ACCESS to PLAIN of global/default and TOKEN of web/default for 1 hour, '
+ok "a line break needs --json" "$(vm get TOKEN L 2>/dev/null || echo "exit $?")$(vm get L TOKEN --json)" 'exit 1{"L":"a\nb","TOKEN":"one"}'
+ok "guest ls has what was asked for" "$("$W" guest ls)" "  asked for web/default/GH_TOKEN  approved, "
+ok "guest ls --json has the spaces" "$("$W" guest ls --json | python3 -c 'import json,sys; print([(s["space"], s["state"]) for s in json.load(sys.stdin)["guests"][0]["spaces"]])')" "[('web', 'ok'), ('global', 'ok')]"
+"$W" guest allow dev PLAIN --global >/dev/null
+ok "take one space back" "$("$W" guest revoke dev --global)$(code vm get LAX)$(vm get PLAIN)" "VM dev may no longer ask from global.
+VM dev may still read PLAIN of global/default. To end that too: ward guest revoke dev PLAINexit 3a b"
+stop; serve; ok "which a restart keeps" "$("$W" guest ls | grep 'may ask')" "  may ask from web  not checked"
+ok "take the rest" "$("$W" guest revoke dev PLAIN)$("$W" guest revoke dev --space web)$(ls "$WARD_HOME/guest")$("$W" guest revoke dev --space web 2>&1 || true)" "VM dev may no longer read PLAIN.VM dev may no longer ask from web.ward: No VM named dev"
 "$W" guest allow dev TOKEN --global >/dev/null; stop
 export WARD_TEST_ANSWER=no; serve; unset WARD_TEST_ANSWER
 ok "a refusal has its code" "$(code vm get TOKEN)" "exit 4"; before=$(asked)

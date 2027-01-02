@@ -304,7 +304,7 @@ final class GuestTests: XCTestCase {
         let before = try state()
         var tries: [Data] = []
         for v in ["status", "pending", "watch", "unlock", "lock", "approve", "deny", "list", "addKey", "setVariables", "variables", "show", "showNamed", "update", "move", "rename", "remove", "log", "sync",
-                  "startSync", "removeMac", "phone", "unpair", "testPush", "guests", "allowGuest", "revokeGuest"] {
+                  "startSync", "removeMac", "phone", "unpair", "testPush", "guests", "allowGuest", "revokeGuest", "allowSpaces", "revokeSpaces"] {
             var q = Request(try XCTUnwrap(Request.Verb(rawValue: v)))
             (q.name, q.names, q.vm, q.values, q.keep) = ("A", ["A"], "dev", ["A": "x"], true)
             if v == "phone" { continue }
@@ -727,11 +727,11 @@ final class GuestTests: XCTestCase {
     func testNothingIsAllowedOnceTheKeysAreGone() throws {
         let g = Guests(home: home, limits: Guests.Limits()) { _, _, _ in }
         defer { g.stop() }
-        let since = try g.begin("dev")
+        let since = try g.begin("dev", .names)
         g.erase()
         let p = Permission(space: "s", set: "default", name: "A", always: false)
         XCTAssertThrowsError(try g.add([p], to: "dev", since: since)) { XCTAssertEqual($0 as? WardError, Broker.erased) }
-        XCTAssertThrowsError(try g.begin("dev"))
+        XCTAssertThrowsError(try g.begin("dev", .names))
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.guests.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: home.guestSocket("dev")))
     }
 
@@ -1100,8 +1100,8 @@ final class GuestTests: XCTestCase {
         approver.answer = {}
         // What connected may be gone, as long as the connection is there.
         let caller = Caller(pid: 999_999, command: "helper", agent: "VM dev")
-        let (p, change) = try XCTUnwrap(b.guests.permission("A", of: "dev", on: Connection(fd: -1)))
-        XCTAssertEqual(try b.read(p, change: change, of: "dev", for: caller) { false }, "1")
+        let found = try XCTUnwrap(b.guests.find(["A"], of: "dev", on: Connection(fd: -1)))
+        XCTAssertEqual(try b.read(found, of: "dev", for: caller) { false }, ["A": "1"])
     }
 
     func testEveryWayOfFailingHasItsWord() throws {
@@ -1413,8 +1413,8 @@ final class GuestSyncTests: XCTestCase {
     func allow(_ m: Mac, _ name: String, _ space: String = "global") throws { try m.broker.allowGuest("d", [name], in: nil, of: [space], always: false, for: m.who) }
     /// What the socket does, without one: these homes' paths are too long for it.
     func read(_ m: Mac, _ name: String) throws -> String {
-        let (p, change) = try XCTUnwrap(m.broker.guests.permission(name, of: "d", on: Connection(fd: -1)))
-        return try m.broker.read(p, change: change, of: "d", for: Caller(pid: 0, command: "sshd", agent: "VM dev")) { false }
+        let found = try XCTUnwrap(m.broker.guests.find([name], of: "d", on: Connection(fd: -1)))
+        return try m.broker.read(found, of: "d", for: Caller(pid: 0, command: "sshd", agent: "VM dev")) { false }[name]!
     }
     func asks(_ m: Mac, _ n: Int, _ line: UInt = #line, _ body: () throws -> Void) rethrows {
         let before = m.approver.reasons.count
@@ -1436,7 +1436,7 @@ final class GuestSyncTests: XCTestCase {
                     _ = try a.broker.removeMac("b", keep: false, for: a.who); _ = a.broker.whenSynced(); b.sync()
                 }
                 XCTAssertFalse(b.home.exists, "\(name) \(late)"); XCTAssertEqual(b.broker.guestList.count, 0); XCTAssertEqual(b.broker.holds, [])
-                XCTAssertNil(b.broker.guests.permission(name, of: "d", on: Connection(fd: -1)))
+                XCTAssertNil(b.broker.guests.find([name], of: "d", on: Connection(fd: -1)))
                 XCTAssertFalse(FileManager.default.fileExists(atPath: b.home.guests.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: b.home.guestFolder.path))
             }
         }
